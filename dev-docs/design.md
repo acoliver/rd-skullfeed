@@ -1,11 +1,11 @@
 # Skullfeed / Local agent handoff
-Design 02 · 15 December 2026 · Android ARM64 and desktop first
+Design 03 · 15 December 2026 · Android ARM64 and desktop first
 
 Build a private reader for the Books and AI Papers series. The unit of attention is an idea. The durable record is a sourced summary and its place in an edition. The user can understand the idea without ever reading the book. Preserve surprising selections and the depth of the paper lessons.
 
 ## Start here
 
-Build the native Rust application in this repository. Start with milestone 0 and prove the reader on a physical device. Keep engine dependencies pinned. The prototype is a design reference.
+Build the native Rust application in this repository. Start with [stage 0](plan.md) and prove the reader on a physical device. Keep engine dependencies pinned. The prototype is a design reference.
 
 Open [prototype.html](prototype.html) from a local checkout. It references the adjacent assets directory. Right opens a worked example, up saves and left skips. Use History to find earlier cards. Sample text is abbreviated. Production editions provide full explanations, source notes, tables and math.
 
@@ -63,16 +63,11 @@ For later unattended delivery, first prove a supported handoff with a deliberate
 
 ## Real Disunity implementation
 
-Inspect [Chess manifest](https://github.com/acoliver/rd-chess/blob/main/Cargo.toml), [Android packaging](https://github.com/acoliver/rd-chess/blob/main/android/README.md), [engine Rust guide](https://github.com/acoliver/real-disunity/blob/main/docs/rust-games.md) and [immediate UI at the Chess pin](https://github.com/acoliver/real-disunity/blob/664a4627d591533c63714b8fd3d74b38648e4f67/docs/immediate-ui.md). Start at 664a4627d591533c63714b8fd3d74b38648e4f67, verified to include the immediate UI guide. Recheck engine-revision and locked toolchain locally. Pin deliberately. Chess’s viewer enables worldrunner/scene-viewer, ui and world, with winit for Android. Keep the facade boundary. Use the smallest working host feature set. No board, camera simulation, lighting or per-frame inference.
-
-- skullfeed-core owns pure Rust state transitions, identifiers, imports and conflict resolution. No renderer or network in core tests. skullfeed-store owns SQLite, full-text search, migrations and transactional outbox. skullfeed-client owns RetainedDriver, platform adapters, view state, focus and gestures. skullfeed-home owns optional pairing, sync, import and model queue. One workspace, one target cache.
-- Mirror the Chess retained lifecycle. Hold a FontBook, register fonts once, use UiDrawList to build UiPresentation, clip visible blocks with push_clip/pop_clip, and submit through the retained compositor. Convert logical dp to physical pixels once, sRGB to linear at draw time. Cache art and text by width, scale and content revision. Check UiDrawLimits and atlas budgets. Avoid rebuilding image snapshots while idle. Redraw on input, resize, data or animation. Measure idle GPU activity and suspend on background.
-- Reader is the risky part. Spike wrapping, glyph fallback, hit testing, selectable spans, copying, IME, accessibility, table pan and math before polishing cards. Use block IDs, measured heights and visible range plus overscan. Render math from a restricted expression format with selectable source fallback. If the engine cannot supply native-quality selection or spoken text, bridge a native document view for reader only with scripts and remote resources disabled. Keep shell, cards, navigation and model state in Rust. Verify lifecycle integration before assuming NativeActivity supports the overlay.
-- Android first follows Chess’s arm64-v8a NativeActivity, compile API 36, minimum 24, Rust aarch64-linux-android, JDK 21 and Gradle 8.13. Use a distinct app ID, own files directory and Android document picker. Exercise Home, resume, process death, rotation, back gesture, keyboard and physical touch. Desktop target macOS and Linux first. iPhone support is unverified and requires a separate host proof if needed.
+See [the native architecture](architecture.md) for feature selection, UI composition, asynchronous work and the app/engine boundary. Use one retained host. Route reusable gaps through [regular upstream PRs](rd-prs.md). The HTML prototype is a reference only.
 
 ## Local storage and synchronization
 
-One SQLite file per installation, plus an optional authoritative SQLite database behind one small service on the home server. Clients communicate over an authenticated private connection on the LAN or existing private VPN. No public service or hosted database needed. Pair with a single-use code, store device credentials in the OS credential store, support revocation. Keep model access only on the host. Budget zero new subscriptions with existing hardware. Electricity, host uptime and remote connectivity still matter. When away without connectivity, both devices remain writable.
+One SQLite file per installation, plus an optional authoritative SQLite database behind one small service on the home server. Clients communicate over an authenticated private connection on the LAN or existing private VPN. No public service or hosted database needed. Pair with a single-use code, store device credentials in the OS credential store, support revocation. Keep host credentials on the host. A standalone client can use its own local weights or personal provider key. Budget zero new subscriptions with existing hardware. Electricity, host uptime and remote connectivity still matter. When away without connectivity, both devices remain writable.
 
 | Record | Important fields and constraints |
 |---|---|
@@ -89,7 +84,7 @@ Merge fields independently. Skip on one device cannot remove a save on another. 
 
 ## Inference and quality gates
 
-Start with no inference dependency. Use heading rules and authored leads. Then configure a self-hosted model endpoint on the home machine with its actual served model ID. Probe supported request format, timeouts and structured output. Reuse one low-priority worker. Cache by entry revision, question, evidence set, model and prompt. Never block navigation on it. First offer Explain differently, Show an example, What challenges this? and Connect to another edition. No live web claims without retrieval.
+The cached More section works without any inference. Optional follow-ups use [the provider contract](architecture.md#model-selection-and-scheduling). Offer a different explanation, a worked example, objections or links to another edition. Keep generated content separate and visibly sourced.
 
 Suggested system prompt for the worker
 
@@ -97,17 +92,6 @@ Suggested system prompt for the worker
 
 Validate IDs and coverage, check numerical examples with deterministic code, and display expansions separately with links to supporting paragraphs. A valid ID alone does not prove support. Offline, queue requests once, permit cancellation and invalidate stale results after a source revision.
 
-Optional phone trial only after measuring the actual handset. Try instruction-tuned Gemma 4 E2B via [LiteRT-LM](https://developers.google.com/edge/litert-lm), then E4B if memory permits. [Model card](https://gemma.ai/models/gemma-4/model-card/). Use for bounded rewrites of cached excerpts. No claim of matching the current curator. Test 30 identical challenges across five editions on host and phone, including Spanish titles, no-answer cases, spoiler traps and arithmetic. Reject any fabricated citation, unmarked spoiler or incorrect worked calculation. Require at least 27 useful answers in blind review, record cold load, peak RAM, latency, battery and thermal behavior over ten consecutive requests. Keep host default unless phone passes. Evaluate any independent selector separately across at least ten shadow editions for repeats, evidence, breadth and actual preference. Never automatically replace the external producer.
-
 ## Delivery order and acceptance
 
-| Stage | Deliverable | Exit test |
-|---|---|---|
-| 0. Prove the host | One illustrated card and the Dropout table, math and source link on desktop and Android | Capture on physical phone. Copy a paragraph, follow link, suspend, resume, verify no continuous idle redraw. Decide reader backend |
-| 1. Offline reader | Fixture import, deck, scrolling, More jumps, bookmarks, history, undo, export | Six cards after repeat import. Confirm Save without read, skip recovery, right without bookmark, tap without decision, explicit completion, relaunch persistence and exact original export |
-| 2. Real inputs | Inbox, share target, edition browser, catalog reconciliation, source revisions | Import multiple real formats. Missing body stays labeled. Malformed import is recoverable. Repeated work preserves both occurrences |
-| 3. Shared state | Host service, pairing, outbox, incremental sync, backups | In airplane mode save on phone and skip same item on desktop. Reconnect in both orders, retry an ACK loss, verify identical projections. Resume at same paragraph at different widths. Restore host backup |
-| 4. Extra depth | Host-backed follow-ups, citations and cache | Unplug the host mid-answer. Deck still works. One queued request resumes once. Run quality gates before enabling by default |
-| 5. Optional experiments | Phone model and independent candidate selection | Report measured comparisons. Keep the existing producer active |
-
-Target first cached card within 1 s on a warm launch, visible response within 100 ms and 60 Hz dragging on target hardware. Measure release builds. Test 320×640, 360×740, 390×844, landscape, 200% text and 1360×900. Include a long Spanish title, very wide equation, missing font, interrupted sync and at least 2,000 synthetic entries. Finish each stage with commands, test evidence, known gaps and a runnable build.
+Use the [implementation plan](plan.md) as the single stage and test checklist. Search, local inference and sync can ship independently after the offline reader.

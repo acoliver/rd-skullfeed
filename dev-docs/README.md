@@ -2,7 +2,13 @@
 
 # Design handoff
 
-Start with the [design and implementation plan](design.md) and [brand guide](BRAND.md). Open [prototype.html](prototype.html) locally from the checkout. The prototype uses six short illustrative excerpts and reads its fonts and artwork from [assets](../assets/). No server or model is required. Browser storage holds demo state when permitted.
+Start with the [implementation plan](plan.md). Check the [Real Disunity PR backlog](rd-prs.md) before adding shared UI or platform behavior.
+
+- [Native architecture and ownership](architecture.md)
+- [Product design, editorial rules and storage contract](design.md)
+- [Brand and assets](BRAND.md)
+
+Open [prototype.html](prototype.html) locally from the checkout. The prototype uses six short illustrative excerpts and reads its fonts and artwork from [assets](../assets/). No server or model is required. Browser storage holds demo state when permitted.
 
 ## Mobile
 
