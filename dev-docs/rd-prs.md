@@ -6,13 +6,13 @@ The first two changes address gaps confirmed by source inspection. Reproduce eac
 
 1. Check current [Real Disunity main](https://github.com/acoliver/real-disunity), the pinned revision and [open PRs](https://github.com/acoliver/real-disunity/pulls). If already fixed, test a pin update. If a PR already covers it, link that work.
 2. For each remaining shared gap, branch from current Real Disunity main. Add a minimal engine-level failing test, implement the reusable fix in its owning crate and run focused tests and applicable repo checks. No Skullfeed-specific paths, flags or dependencies in RD.
-3. Open a regular GitHub pull request against **acoliver/real-disunity → main**. Include a reproducer, before and after behavior, test commands and platform evidence. Link the PR from the dependent Skullfeed work. No separate issue or proposal is required.
+3. Open a regular GitHub pull request against **acoliver/real-disunity → main**. Include a reproducer, before and after behavior, test commands and platform evidence. Link the PR from the dependent Skullfeed work. Reference the existing issue where one is listed below.
 4. When merged, update the Skullfeed engine pin and lockfile together in a separate integration change. Rerun the affected checks on desktop and Android and record the first passing SHA. No app-side substitute while waiting.
 
 | Dependency | Status | RD PR | First passing revision |
 |---|---|---|---|
-| Editorial glyphs | Reproduce on current main | Pending | Pending |
-| Android clipboard | Reproduce on current main | Pending | Pending |
+| Editorial glyphs | [RD #471](https://github.com/acoliver/real-disunity/issues/471) · source confirmed | Pending | Pending |
+| Android clipboard | [RD #472](https://github.com/acoliver/real-disunity/issues/472) · device test pending | Pending | Pending |
 
 ## RD-1 · Allow ordinary editorial Unicode in shared text layout
 
