@@ -32,7 +32,7 @@ fn run() -> Result<()> {
                  test: all workspace targets\n\
                  offscreen: headless render acceptance (pass --output DIR); not implemented yet\n\
                  window: Xvfb window harness (pass --output DIR)\n\
-                 emulator: headless Android emulator gate (pass --apk PATH --output DIR)\n\
+                 emulator: headless Android emulator gate (pass --apk PATH --component PACKAGE/ACTIVITY --output DIR)\n\
                  ci: all gates; pass --output NEW_DIR\n\
                  python-tests: tools unittest suite\n\
                  Gates that need the un-built reader binary fail loudly; nothing is skipped."
