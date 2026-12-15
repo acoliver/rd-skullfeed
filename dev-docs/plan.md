@@ -4,12 +4,19 @@
 
 This is a proposed implementation backlog. The HTML prototype demonstrates intent. Native builds and device benchmarks remain outstanding.
 
+## Agent-runnable verification
+
+An agent on the Linux development box runs every harness below and judges only captured frames and traces. The human tests on physical hardware only after agent gates pass. Follow the rd-chess pattern: one `cargo xtask` entry point (check, build, test, offscreen, window, emulator, ci), stdlib Python harnesses that write evidence to a fresh `--output` directory, an explicit Vulkan ICD requirement so GPU checks are never skipped, and Xvfb with injected real pointer and keyboard input on an isolated display. A logged command alone never proves a visible move; a passing capture, frame diff and state readback do.
+
+The Linux stack substitutes lavapipe for macOS Metal in offscreen runs. The Android path installs a headless arm64 system image with an emulator, driven through `adb` for install, `adb shell input` gestures, `screencap` frames and logcat. IME composition, TalkBack, thermal behavior, real clipboard across applications, sleep and resume, and 16 KB page-size behavior stay with the human on a device; everything before that is agent work.
+
 ## 0 · Prove engine capabilities first
 
 1. Record the Chess pin, current RD main SHA, toolchain, phone model, physical memory and Android build. Inspect the pin before selecting features. Create a minimal desktop window and Android launcher sharing one retained driver.
 2. Draw one real card and a reader with headings, linked text, a wide table and a formula. Feed actual sample strings, including the em dash. Verify hit targets, selection, copy, keyboard, IME, TalkBack, resizing, sleep and surface recreation.
 3. Run [the RD probes](rd-prs.md). Record each as supported, upstream pending with reference, or reproducible gap. First verify the two source-confirmed cases on current RD main. Capture a screen, trace and smallest failing input. Submit each confirmed shared fix as a regular GitHub PR against acoliver/real-disunity main and link it here.
 4. Advance independent work on import, state, sync and model evaluation while a capability is pending. Never count a disabled control as passing. Native release requires passing reader fidelity and accessibility checks.
+5. Wire the agent gates before feature work. `xtask ci` runs Rust tests, offscreen render acceptance under lavapipe and the Xvfb window harness with real injected pointer and keyboard input, comparing captures of the drawn card and reader against references. An `xtask emulator` step builds the arm64 APK, boots the headless image, installs it and drives tap, swipe and rotation through adb, capturing screencap frames and verifying deck, reader and persisted state after Home and resume. Each stage's exit tests split into agent gates run here and the final human pass on a physical device; a stage is not done until its agent gates pass on committed revisions.
 
 ## 1 · Ship the offline vertical slice
 
