@@ -36,7 +36,7 @@ One entry point drives every gate; evidence always goes to a fresh `--output` di
 | `cargo xtask build` / `cargo xtask test` | workspace build and tests (`test` requires `VK_DRIVER_FILES`) |
 | `cargo xtask python-tests` | `tools/` unittest suite |
 | `cargo xtask window --output DIR` | Xvfb window harness with injected pointer/keyboard input |
-| `cargo xtask emulator --apk PATH.apk --output DIR` | headless Android emulator gate |
+| `cargo xtask emulator --apk PATH.apk --component PACKAGE/ACTIVITY --output DIR` | headless Android emulator gate |
 | `cargo xtask ci --output NEW_DIR` | python-tests → check → test → offscreen → window |
 
-Required env: `ANDROID_HOME`, `ANDROID_AVD_HOME`, `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`. Known-missing on the dev box (needs sudo): `xvfb`, `xdotool` and `x11-apps` (for `import`). Offscreen and the scene-driving part of the window gate are not implemented yet and fail loudly until stage 1; the physical-device arm64 check stays with the human.
+Required env: `ANDROID_HOME`, `ANDROID_AVD_HOME`, `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`. The window gate requires `xvfb`, `xdotool` and `x11-apps` (for `xwd`); it allocates a private display with `Xvfb -displayfd`, targets the visible Skullfeed window for injected input, and saves captured frames as `.xwd` evidence. A missing reader binary/window or capture tool fails the gate; an unrelated test window does not count as a reader pass. Offscreen and the scene-driving part of the window gate are not implemented yet and fail loudly until stage 1; the physical-device arm64 check stays with the human.

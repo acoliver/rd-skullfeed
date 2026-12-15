@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Run the Skullfeed reader on an isolated Xvfb display with real injected input.
 
-Python 3.10+, stdlib only. Missing Xvfb/xdotool fails, never skips: a logged
-command alone proves nothing, only captured frames and injected input count.
-Stage-0 skeleton: process, display, input-injection and capture scaffolding
-work; the scene-driving script is a marked TODO hook.
+Python 3.10+, stdlib only. Missing Xvfb/xdotool/xwd or a missing reader window
+fails, never skips: only a captured reader window and injected input count.
 """
 from __future__ import annotations
 
 import argparse
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -19,50 +18,25 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SCREEN = "1600x1200x24"
-# First server number leaves room for a developer's own displays below :100.
-FIRST_DISPLAY = 100
-# Bounded so a broken X server cannot spin the scan forever.
-DISPLAY_SCAN_LIMIT = 100
+DISPLAY_START_TIMEOUT = 10
 APPEARANCE_TIMEOUT = 180
-FRAME_INTERVAL_SECONDS = 0.5
-
-
-def display_in_use(display, xdo):
-    """True when something already listens on this display number.
-
-    Probing by starting an Xvfb would kill whatever runs there, so we never
-    do that; a connect-only xdotool probe is safe.
-    """
-    probe = subprocess.run([xdo, "display", display, "getdisplaygeometry"],
-                           capture_output=True, timeout=10, check=False)
-    return probe.returncode == 0
-
-
-def find_free_display(xdo, first=FIRST_DISPLAY):
-    """Reserve the first display number nothing currently holds."""
-    for number in range(first, first + DISPLAY_SCAN_LIMIT):
-        display = f":{number}"
-        if not display_in_use(display, xdo):
-            return display
-    raise ValueError(
-        f"no free Xvfb display in :{first}-:{first + DISPLAY_SCAN_LIMIT - 1}; "
-        "window acceptance NOT verified")
 
 
 def prerequisites():
     tools = {}
-    for tool in ("Xvfb", "xvfb-run", "xdotool", "import"):
+    for tool in ("Xvfb", "xdotool", "xwd"):
         executable = shutil.which(tool)
         if not executable:
-            # "import" ships with x11-apps; name the packages so the fix is one command.
             raise ValueError(
                 f"required window prerequisite missing: {tool}; "
-                "install xvfb, xdotool and x11-apps (e.g. sudo apt-get install xvfb xdotool x11-apps); "
+                "install xvfb, xdotool and x11-apps (for xwd); "
                 "window acceptance NOT verified")
         tools[tool] = executable
     binary = ROOT / "target" / "debug" / "skullfeed"
     if not binary.is_file():
-        raise ValueError("skullfeed binary missing; first run cargo xtask build")
+        raise ValueError(
+            "skullfeed reader binary missing; first run cargo xtask build; "
+            "window acceptance NOT verified")
     return tools, binary.resolve()
 
 
@@ -74,81 +48,160 @@ def log_tail(path, count):
         return "".join(deque(stream, maxlen=count)) or "(log is empty)\n"
 
 
-def click(xdo, display, x, y):
-    """Inject a real pointer click through the focused window."""
-    subprocess.run([xdo, "mousemove", "--sync", "--window", display, str(x), str(y)],
-                   check=True, timeout=10)
-    subprocess.run([xdo, "click", "--window", display, "1"], check=True, timeout=10)
+def start_xvfb(xvfb_path, log_path, environment):
+    """Start a private X server and let it atomically allocate its display."""
+    read_fd, write_fd = os.pipe()
+    process = None
+    try:
+        with log_path.open("w") as log:
+            process = subprocess.Popen(
+                [xvfb_path, "-displayfd", str(write_fd), "-screen", "0", SCREEN,
+                 "-nolisten", "tcp"],
+                cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, pass_fds=(write_fd,),
+                start_new_session=True)
+        os.close(write_fd)
+        write_fd = None
+        readable, _, _ = select.select([read_fd], [], [], DISPLAY_START_TIMEOUT)
+        if not readable:
+            raise ValueError(
+                f"Xvfb did not allocate an isolated display within {DISPLAY_START_TIMEOUT}s\n"
+                f"xvfb.log (last 20 lines):\n{log_tail(log_path, 20)}")
+        response = os.read(read_fd, 64).decode("ascii", errors="replace").strip()
+        if not response.isdecimal():
+            raise ValueError(
+                f"Xvfb returned invalid display number {response!r}\n"
+                f"xvfb.log (last 20 lines):\n{log_tail(log_path, 20)}")
+        return process, f":{response}"
+    except BaseException:
+        if process is not None:
+            stop_process(process)
+        raise
+    finally:
+        os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
 
 
-def key(xdo, display, *keysyms):
-    """Inject real key events through the focused window."""
-    subprocess.run([xdo, "key", "--sync", "--window", display, *keysyms],
-                   check=True, timeout=10)
+def stop_process(process):
+    """Terminate a process group and escalate if it does not stop promptly."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
 
 
-def grab(xdotool_path, image_path, output, name):
-    """Capture one window frame into the evidence directory."""
-    frame = output / f"{name}.png"
-    subprocess.run([xdotool_path, "getwindowgeometry", "--shell"], check=True, timeout=10,
-                   stdout=subprocess.DEVNULL)
-    subprocess.run([image_path, "-window", "root", str(frame)], check=True, timeout=30)
+def display_environment(display):
+    environment = dict(os.environ, DISPLAY=display)
+    environment.pop("WAYLAND_DISPLAY", None)
+    return environment
+
+
+def click(xdo, display, window_id, x, y):
+    """Inject a real pointer click into the identified window on the private display."""
+    environment = display_environment(display)
+    subprocess.run([xdo, "mousemove", "--sync", "--window", window_id, str(x), str(y)],
+                   env=environment, check=True, timeout=10)
+    subprocess.run([xdo, "click", "--window", window_id, "1"],
+                   env=environment, check=True, timeout=10)
+
+
+def key(xdo, display, window_id, *keysyms):
+    """Inject real key events into the identified window on the private display."""
+    subprocess.run([xdo, "key", "--window", window_id, *keysyms],
+                   env=display_environment(display), check=True, timeout=10)
+
+
+def window_center(xdo, display, window_id):
+    result = subprocess.run(
+        [xdo, "getwindowgeometry", "--shell", window_id], env=display_environment(display),
+        capture_output=True, text=True, timeout=10, check=True)
+    geometry = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    try:
+        width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+    except (KeyError, ValueError) as error:
+        raise ValueError(f"could not determine geometry of reader window {window_id}") from error
+    if width < 1 or height < 1:
+        raise ValueError(f"reader window {window_id} has invalid size {width}x{height}")
+    return width // 2, height // 2
+
+
+def grab(xwd_path, display, window_id, output, name):
+    """Capture exactly one window into the evidence directory as an XWD file."""
+    frame = output / f"{name}.xwd"
+    subprocess.run([xwd_path, "-display", display, "-id", window_id, "-out", str(frame)],
+                   check=True, timeout=30)
     if not frame.is_file():
         raise ValueError(f"frame capture produced no file: {frame}")
+    if frame.stat().st_size == 0:
+        raise ValueError(f"frame capture produced an empty file: {frame}")
     return frame
 
 
 def run_case(output, tools, binary):
-    """Drive one case end to end: display, binary, injected input, frames."""
-    display = find_free_display(tools["xdotool"])
+    """Drive one reader case end to end: private display, input, and window capture."""
     output.mkdir(parents=True, exist_ok=True)
     progress_log = output / "progress.log"
     xvfb_log = output / "xvfb.log"
-    environment = dict(os.environ, DISPLAY=display)
+    reader_log = output / "reader.log"
+    server_environment = dict(os.environ)
+    server_environment.pop("DISPLAY", None)
+    xvfb = None
+    app = None
     with progress_log.open("w") as stream:
+        started = time.monotonic()
+
         def log(message):
             stream.write(f"[window elapsed={time.monotonic() - started:.2f}s] {message}\n")
             stream.flush()
 
-        started = time.monotonic()
-        xvfb = subprocess.Popen(
-            [tools["Xvfb"], display, "-screen", "0", SCREEN, "-nolisten tcp"],
-            cwd=ROOT, env=environment, stdout=xvfb_log.open("w"), stderr=subprocess.STDOUT,
-            start_new_session=True)
-        app = None
         try:
-            wait_until(lambda: window_exists(tools["xdotool"], display),
-                       "skullfeed window appears", xvfb, log)
-            app = subprocess.Popen([str(binary)], cwd=ROOT, env=environment,
-                                   start_new_session=True,
-                                   stdout=xvfb_log.open("a", buffering=1), stderr=subprocess.STDOUT)
-            window = find_window(tools["xdotool"], display)
-            log(f"ready: skullfeed window {window}")
-            # TODO(stage 1): replace with the real scene script -- tap the first card,
-            # swipe, open the reader -- judged on captured frames and state readback.
-            click(tools["xdotool"], window, 800, 600)
-            log("injected: center click")
-            key(tools["xdotool"], window, "Right", "Escape")
-            log("injected: Right Escape")
-            grab(tools["xdotool"], tools["import"], output, "after-input")
-            log("captured: after-input.png")
+            xvfb, display = start_xvfb(tools["Xvfb"], xvfb_log, server_environment)
+            environment = display_environment(display)
+            log(f"started isolated Xvfb display {display}")
+            wait_until(lambda: display_ready(tools["xdotool"], display),
+                       "isolated Xvfb display becomes ready", xvfb, log)
+            with reader_log.open("w") as reader_stream:
+                app = subprocess.Popen([str(binary)], cwd=ROOT, env=environment,
+                                       start_new_session=True,
+                                       stdout=reader_stream, stderr=subprocess.STDOUT)
+            try:
+                wait_until(lambda: window_exists(tools["xdotool"], display),
+                           "skullfeed reader window appears", app, log)
+            except ValueError as error:
+                raise ValueError(
+                    f"{error}; reader.log (last 20 lines):\n{log_tail(reader_log, 20)}") from error
+            window_id = find_window(tools["xdotool"], display)
+            log(f"ready: skullfeed reader window {window_id}")
+            center_x, center_y = window_center(tools["xdotool"], display, window_id)
+            click(tools["xdotool"], display, window_id, center_x, center_y)
+            log(f"injected: center click into {window_id}")
+            key(tools["xdotool"], display, window_id, "Right", "Escape")
+            log(f"injected: Right Escape into {window_id}")
+            grab(tools["xwd"], display, window_id, output, "after-input")
+            log("captured: after-input.xwd")
         finally:
             for process in (app, xvfb):
                 if process is not None:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait(timeout=5)
-        if app is not None and app.poll() not in (0, None):
-            raise ValueError(
-                f"skullfeed exited with {app.returncode} under Xvfb\n"
-                f"progress.log (last 20 lines):\n{log_tail(progress_log, 20)}"
-                f"xvfb.log (last 20 lines):\n{log_tail(xvfb_log, 20)}")
+                    stop_process(process)
+
+    if app is not None and app.returncode not in (0, None):
+        raise ValueError(
+            f"skullfeed reader exited with {app.returncode} under Xvfb\n"
+            f"reader.log (last 20 lines):\n{log_tail(reader_log, 20)}")
+
+
+def display_ready(xdo, display):
+    result = subprocess.run([xdo, "getdisplaygeometry"], env=display_environment(display),
+                            capture_output=True, timeout=10, check=False)
+    return result.returncode == 0
 
 
 def window_exists(xdo, display):
@@ -158,26 +211,26 @@ def window_exists(xdo, display):
 def find_window(xdo, display):
     windows = search_windows(xdo, display)
     if not windows:
-        raise ValueError("no skullfeed window found")
+        raise ValueError("no visible skullfeed reader window found")
     return windows[0]
 
 
 def search_windows(xdo, display):
-    result = subprocess.run([xdo, "search", "--display", display, "--name", "skullfeed"],
-                            capture_output=True, text=True, timeout=10, check=False)
+    result = subprocess.run(
+        [xdo, "search", "--onlyvisible", "--name", "skullfeed"],
+        env=display_environment(display), capture_output=True, text=True, timeout=10, check=False)
     if result.returncode != 0:
         return []
     return result.stdout.split()
 
 
 def wait_until(predicate, label, process, log):
-    """Wait for a predicate; a dead process fails immediately with its log tails."""
+    """Wait for a predicate; a dead process fails immediately."""
     deadline = time.monotonic() + APPEARANCE_TIMEOUT
     log(f"wait: {label}")
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise ValueError(
-                f"process exited with {process.returncode} waiting for {label}")
+            raise ValueError(f"process exited with {process.returncode} waiting for {label}")
         try:
             if predicate():
                 log(f"ready: {label}")
