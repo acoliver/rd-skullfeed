@@ -2739,6 +2739,7 @@ name = "skullfeed"
 version = "0.1.0"
 dependencies = [
  "reader_core",
+ "serde_json",
  "winit",
  "worldrunner",
 ]
