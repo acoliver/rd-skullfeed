@@ -7,8 +7,13 @@ use std::fmt;
 use std::path::Path;
 
 mod anchors;
+mod document;
 mod markdown;
 pub use anchors::{ReadingPosition, ReadingPositionLookup};
+pub use document::{
+    Document, DocumentBlock, DocumentBlockKind, DocumentLink, DocumentPart, DocumentPositionError,
+    DocumentPositionMapping, DocumentPositionNotice,
+};
 use markdown::parse_edition;
 
 const SCHEMA_VERSION: i64 = 2;
