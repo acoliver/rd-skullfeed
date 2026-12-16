@@ -45,3 +45,9 @@ cargo xtask emulator --apk android/app/build/outputs/apk/debug/app-debug.apk \
 The harness reserves an unused port pair (default 5554/5555, override the even port with `SKULLFEED_EMULATOR_PORT`), starts a read-only AVD and targets only its serial. It saves the first and latest startup frames. Passing OCR does not establish accessibility. On the current RD pin Android exposes only the activity title to UI Automator; see [RD #474](https://github.com/acoliver/real-disunity/issues/474). The gate must fail until actual controls are accessible.
 
 For an independent visual and SQLite diagnostic, run `python3 tools/verify_android_visual.py --apk android/app/build/outputs/apk/debug/app-debug.apk --output /tmp/skullfeed-visual-new`. This verifies Open, Back, left swipe, targeted Undo, portrait to landscape and back, same-process Home/resume and force-stop/relaunch with SQLite comparisons. It does not verify accessibility.
+
+## Importing Markdown
+
+Open a Markdown or text document with Skullfeed, or share text from another app. Confirm the import to stage a private copy (maximum 4 MiB). Document URIs require a temporary read grant; the app requests no broad storage permission. The Rust worker processes completed `.md` files on startup and return to the foreground. It removes committed staging copies and moves malformed input to `files/inbox/quarantine` without replacing the last valid revision.
+
+Run `python3 tools/verify_android_import.py --apk android/app/build/outputs/apk/debug/app-debug.apk --output /tmp/skullfeed-import-new` from the repo root. The diagnostic uses a private emulator and the Android text Share intent. It checks the confirmation dialog, changed title, exact stored bytes, duplicate import and malformed input. It does not establish file-provider compatibility.

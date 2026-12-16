@@ -1,3 +1,5 @@
+#[cfg(any(test, target_os = "android"))]
+mod inbox;
 #[cfg(not(target_os = "android"))]
 pub(crate) mod offscreen;
 
@@ -5,7 +7,12 @@ mod reading;
 use crate::data::{
     Action, Document, DocumentPart, Entry, ReadingPosition, ReadingPositionLookup, Store,
 };
-use std::{collections::HashMap, error::Error, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use worldrunner::glam::{UVec2, Vec2};
 use worldrunner::{
     scene::{
@@ -128,6 +135,8 @@ struct Reader {
     widget_placements: HashMap<&'static str, WidgetPlacement>,
     rows: Vec<CollectionRow>,
     groups: [ObjectHandle; 3],
+    #[cfg(target_os = "android")]
+    inbox: Option<inbox::InboxWorker>,
 }
 
 impl Reader {
@@ -181,6 +190,8 @@ impl Reader {
             widget_placements: HashMap::new(),
             rows: Vec::new(),
             groups,
+            #[cfg(target_os = "android")]
+            inbox: None,
         };
         reader.build_rail(root, sans, bold)?;
         reader.build_deck(deck_group, sans, bold, serif)?;
@@ -191,6 +202,37 @@ impl Reader {
             .map_err(|error| error.to_string())?;
         reader.refresh()?;
         Ok(reader)
+    }
+
+    #[cfg(target_os = "android")]
+    fn enable_inbox(
+        &mut self,
+        host: &mut RetainedHost,
+        inbox_directory: PathBuf,
+        database_path: PathBuf,
+    ) -> Result<(), Box<dyn Error>> {
+        let queue = host.work_queue(1, 1)?;
+        let mut worker = inbox::InboxWorker::new(inbox_directory, database_path, queue);
+        worker.start_cold_launch();
+        self.inbox = Some(worker);
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    fn handle_inbox_event(&mut self, event: &RetainedEvent) -> Result<(), String> {
+        let mut refresh = false;
+        if let Some(worker) = &mut self.inbox {
+            match event {
+                RetainedEvent::Input(RetainedInput::Focused(false)) => worker.backgrounded(),
+                RetainedEvent::Input(RetainedInput::Focused(true)) => worker.foregrounded(),
+                RetainedEvent::WorkReady => refresh = worker.work_ready(),
+                _ => {}
+            }
+        }
+        if refresh {
+            self.refresh()?;
+        }
+        Ok(())
     }
 
     fn build_rail(
@@ -1758,6 +1800,9 @@ impl RetainedDriver for Reader {
         host: &mut RetainedEventHost<'_>,
         event: &RetainedEvent,
     ) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        self.handle_inbox_event(event)?;
+
         match event {
             RetainedEvent::Accessibility(request) => {
                 let layout = self.layout()?;
@@ -1802,7 +1847,7 @@ impl RetainedDriver for Reader {
 
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> Result<(), Box<dyn Error>> {
-    run(ViewerStart::new()?, open_store()?)
+    run(ViewerStart::new()?, open_store()?, None)
 }
 
 #[cfg(target_os = "android")]
@@ -1812,13 +1857,31 @@ pub fn run_android(
     let directory = app
         .internal_data_path()
         .ok_or("Missing Android files directory")?;
-    run(ViewerStart::android(app)?, store_at(&directory)?)
+    let inbox_directory = directory.join("inbox");
+    let database_path = directory.join("reader.sqlite3");
+    run(
+        ViewerStart::android(app)?,
+        store_at(&directory)?,
+        Some((inbox_directory, database_path)),
+    )
 }
 
-fn run(start: ViewerStart, store: Store) -> Result<(), Box<dyn Error>> {
+fn run(
+    start: ViewerStart,
+    store: Store,
+    inbox_paths: Option<(PathBuf, PathBuf)>,
+) -> Result<(), Box<dyn Error>> {
     let scene = empty_scene()?;
     let mut reader = Reader::new(store)?;
     let host = RetainedHost::new(scene, viewer_options())?;
+    #[cfg(target_os = "android")]
+    let mut host = host;
+    #[cfg(target_os = "android")]
+    if let Some((inbox_directory, database_path)) = inbox_paths {
+        reader.enable_inbox(&mut host, inbox_directory, database_path)?;
+    }
+    #[cfg(not(target_os = "android"))]
+    drop(inbox_paths);
     host.run(start, &mut reader)?;
     Ok(())
 }
