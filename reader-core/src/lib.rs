@@ -1,0 +1,566 @@
+#![forbid(unsafe_code)]
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::Path;
+
+mod markdown;
+use markdown::parse_edition;
+
+const SCHEMA_VERSION: i64 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub more: String,
+    pub saved: bool,
+    pub read: bool,
+    pub queued: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Open,
+    Save,
+    Skip,
+    More,
+    Read,
+    Unread,
+    Unsave,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Action(Action),
+    Undo { target_event_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub id: String,
+    pub sequence: i64,
+    pub entry_id: String,
+    pub revision: i64,
+    pub kind: EventKind,
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    Sql(rusqlite::Error),
+    InvalidEdition(String),
+    NotFound(String),
+    NothingToUndo,
+    EventAlreadyUndone(String),
+    UnsupportedSchema(i64),
+    CorruptDatabase(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sql(error) => write!(f, "SQLite error: {error}"),
+            Self::InvalidEdition(message) => write!(f, "invalid edition: {message}"),
+            Self::NotFound(message) => write!(f, "not found: {message}"),
+            Self::NothingToUndo => write!(f, "there is no action to undo"),
+            Self::EventAlreadyUndone(id) => write!(f, "event {id} has already been undone"),
+            Self::UnsupportedSchema(version) => {
+                write!(f, "database schema version {version} is not supported")
+            }
+            Self::CorruptDatabase(message) => write!(f, "invalid store data: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sql(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sql(value)
+    }
+}
+
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let mut connection = Connection::open(path)?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        match version {
+            0 => {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                transaction.execute_batch(
+                    "CREATE TABLE editions (
+                        edition_id TEXT PRIMARY KEY,
+                        series TEXT NOT NULL,
+                        edition_number INTEGER NOT NULL,
+                        current_revision INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE(series, edition_number)
+                    );
+                    CREATE TABLE edition_revisions (
+                        import_order INTEGER PRIMARY KEY AUTOINCREMENT,
+                        edition_id TEXT NOT NULL REFERENCES editions(edition_id),
+                        revision INTEGER NOT NULL,
+                        digest BLOB NOT NULL,
+                        raw BLOB NOT NULL,
+                        UNIQUE(edition_id, revision),
+                        UNIQUE(edition_id, digest)
+                    );
+                    CREATE TABLE entries (
+                        entry_id TEXT PRIMARY KEY,
+                        edition_id TEXT NOT NULL REFERENCES editions(edition_id),
+                        work_id TEXT NOT NULL,
+                        ordinal INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        more TEXT NOT NULL,
+                        revision INTEGER NOT NULL,
+                        UNIQUE(edition_id, ordinal)
+                    );
+                    CREATE INDEX entries_edition_order ON entries(edition_id, ordinal);
+                    CREATE TABLE events (
+                        sequence INTEGER PRIMARY KEY,
+                        event_id TEXT NOT NULL UNIQUE,
+                        entry_id TEXT NOT NULL,
+                        revision INTEGER NOT NULL,
+                        kind TEXT NOT NULL,
+                        target_event_id TEXT,
+                        action TEXT,
+                        UNIQUE(target_event_id)
+                    );
+                    PRAGMA user_version = 1;",
+                )?;
+                transaction.commit()?;
+            }
+            SCHEMA_VERSION => {}
+            other => return Err(StoreError::UnsupportedSchema(other)),
+        }
+
+        Ok(Self { connection })
+    }
+
+    pub fn import(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        let edition = parse_edition(bytes)?;
+        let digest = Sha256::digest(bytes).to_vec();
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_revision = transaction
+            .query_row(
+                "SELECT raw FROM edition_revisions
+                 WHERE edition_id = ?1 AND digest = ?2",
+                params![edition.id, digest],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing_revision {
+            if existing == bytes {
+                transaction.commit()?;
+                return Ok(());
+            }
+            return Err(StoreError::CorruptDatabase(
+                "SHA-256 collision for edition content".to_owned(),
+            ));
+        }
+
+        let edition_exists = transaction
+            .query_row(
+                "SELECT 1 FROM editions WHERE edition_id = ?1",
+                [&edition.id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !edition_exists {
+            transaction.execute(
+                "INSERT INTO editions (edition_id, series, edition_number)
+                 VALUES (?1, ?2, ?3)",
+                params![edition.id, edition.series, edition.number],
+            )?;
+        }
+
+        let current_revision: i64 = transaction.query_row(
+            "SELECT current_revision FROM editions WHERE edition_id = ?1",
+            [&edition.id],
+            |row| row.get(0),
+        )?;
+        let revision = current_revision + 1;
+        transaction.execute(
+            "INSERT INTO edition_revisions (edition_id, revision, digest, raw)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![edition.id, revision, digest, bytes],
+        )?;
+
+        transaction.execute("DELETE FROM entries WHERE edition_id = ?1", [&edition.id])?;
+        for parsed in edition.entries {
+            transaction.execute(
+                "INSERT INTO entries
+                    (entry_id, edition_id, work_id, ordinal, title, summary, more, revision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    parsed.id,
+                    edition.id,
+                    parsed.work_id,
+                    parsed.ordinal,
+                    parsed.title,
+                    parsed.summary,
+                    parsed.more,
+                    revision,
+                ],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE editions SET current_revision = ?1 WHERE edition_id = ?2",
+            params![revision, edition.id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn entries(&self) -> Result<Vec<Entry>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT entry_id, title, summary, more
+             FROM entries e JOIN editions d USING (edition_id)
+             ORDER BY d.series COLLATE NOCASE, d.edition_number, e.ordinal, e.entry_id",
+        )?;
+        let stored_entries = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let events = self.events()?;
+        let undone = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Undo { target_event_id } => Some(target_event_id.as_str()),
+                EventKind::Action(_) => None,
+            })
+            .collect::<HashSet<_>>();
+        let mut projections = HashMap::new();
+        for (id, _, _, _) in &stored_entries {
+            projections.insert(id.clone(), Projection::initial());
+        }
+        for event in &events {
+            if undone.contains(event.id.as_str()) {
+                continue;
+            }
+            if let (Some(projection), EventKind::Action(action)) =
+                (projections.get_mut(&event.entry_id), &event.kind)
+            {
+                projection.apply(*action);
+            }
+        }
+
+        stored_entries
+            .into_iter()
+            .map(|(id, title, summary, more)| {
+                let projection = projections.get(&id).ok_or_else(|| {
+                    StoreError::CorruptDatabase(format!("entry {id} has no projection"))
+                })?;
+                Ok(Entry {
+                    id,
+                    title,
+                    summary,
+                    more,
+                    saved: projection.saved,
+                    read: projection.read,
+                    queued: projection.queued,
+                })
+            })
+            .collect()
+    }
+
+    pub fn apply(&mut self, id: &str, action: Action) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision: i64 = transaction
+            .query_row(
+                "SELECT revision FROM entries WHERE entry_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("entry {id}")))?;
+        let sequence = next_sequence(&transaction)?;
+        let event_id = event_id(sequence);
+        transaction.execute(
+            "INSERT INTO events (sequence, event_id, entry_id, revision, kind, action)
+             VALUES (?1, ?2, ?3, ?4, 'action', ?5)",
+            params![sequence, event_id, id, revision, action.as_str()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target: Option<String> = transaction
+            .query_row(
+                "SELECT e.event_id
+                 FROM events e
+                 WHERE e.kind = 'action'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM events u
+                       WHERE u.kind = 'undo' AND u.target_event_id = e.event_id
+                   )
+                 ORDER BY e.sequence DESC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let target = target.ok_or(StoreError::NothingToUndo)?;
+        insert_undo_event(&transaction, &target)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn undo_event(&mut self, target_event_id: &str) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_undo_event(&transaction, target_event_id)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn events(&self) -> Result<Vec<Event>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT event_id, sequence, entry_id, revision, kind, action, target_event_id
+             FROM events ORDER BY sequence",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, sequence, entry_id, revision, kind, action, target_event_id) = row?;
+            let kind = match kind.as_str() {
+                "action" => {
+                    EventKind::Action(Action::from_str(action.as_deref().ok_or_else(|| {
+                        StoreError::CorruptDatabase(format!("event {id} has no action"))
+                    })?)?)
+                }
+                "undo" => EventKind::Undo {
+                    target_event_id: target_event_id.ok_or_else(|| {
+                        StoreError::CorruptDatabase(format!("undo event {id} has no target"))
+                    })?,
+                },
+                other => {
+                    return Err(StoreError::CorruptDatabase(format!(
+                        "event {id} has unknown kind {other}"
+                    )))
+                }
+            };
+            Ok(Event {
+                id,
+                sequence,
+                entry_id,
+                revision,
+                kind,
+            })
+        })
+        .collect()
+    }
+
+    pub fn export(&self) -> Result<Vec<u8>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT raw FROM edition_revisions ORDER BY import_order DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound("no imported edition".to_owned()))
+    }
+
+    pub fn export_edition(&self, edition_id: &str) -> Result<Vec<u8>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT r.raw FROM edition_revisions r
+                 JOIN editions d USING (edition_id)
+                 WHERE d.edition_id = ?1 AND r.revision = d.current_revision",
+                [edition_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("edition {edition_id}")))
+    }
+
+    pub fn export_revision(&self, edition_id: &str, revision: i64) -> Result<Vec<u8>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT raw FROM edition_revisions WHERE edition_id = ?1 AND revision = ?2",
+                params![edition_id, revision],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("edition {edition_id} revision {revision}"))
+            })
+    }
+
+    pub fn revision_count(&self, edition_id: &str) -> Result<i64, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT COUNT(*) FROM edition_revisions WHERE edition_id = ?1",
+                [edition_id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+    }
+
+    pub fn latest_edition_id(&self) -> Result<String, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT edition_id FROM edition_revisions
+                 ORDER BY import_order DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound("no imported edition".to_owned()))
+    }
+}
+
+struct Projection {
+    saved: bool,
+    read: bool,
+    queued: bool,
+}
+
+impl Projection {
+    fn initial() -> Self {
+        Self {
+            saved: false,
+            read: false,
+            queued: true,
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Open => {}
+            Action::Save => {
+                self.saved = true;
+                self.queued = false;
+            }
+            Action::Skip | Action::More => self.queued = false,
+            Action::Read => self.read = true,
+            Action::Unread => self.read = false,
+            Action::Unsave => self.saved = false,
+        }
+    }
+}
+
+impl Action {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Save => "save",
+            Self::Skip => "skip",
+            Self::More => "more",
+            Self::Read => "read",
+            Self::Unread => "unread",
+            Self::Unsave => "unsave",
+        }
+    }
+
+    fn from_str(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "open" => Ok(Self::Open),
+            "save" => Ok(Self::Save),
+            "skip" => Ok(Self::Skip),
+            "more" => Ok(Self::More),
+            "read" => Ok(Self::Read),
+            "unread" => Ok(Self::Unread),
+            "unsave" => Ok(Self::Unsave),
+            other => Err(StoreError::CorruptDatabase(format!(
+                "unknown action {other}"
+            ))),
+        }
+    }
+}
+
+fn next_sequence(transaction: &Transaction<'_>) -> Result<i64, StoreError> {
+    let sequence: i64 = transaction.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(sequence)
+}
+
+fn event_id(sequence: i64) -> String {
+    format!("event-{sequence:020}")
+}
+
+fn insert_undo_event(
+    transaction: &Transaction<'_>,
+    target_event_id: &str,
+) -> Result<(), StoreError> {
+    let target: Option<(String, i64)> = transaction
+        .query_row(
+            "SELECT entry_id, revision FROM events
+             WHERE event_id = ?1 AND kind = 'action'",
+            [target_event_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (entry_id, revision) =
+        target.ok_or_else(|| StoreError::NotFound(format!("action event {target_event_id}")))?;
+    let already_undone: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE kind = 'undo' AND target_event_id = ?1)",
+        [target_event_id],
+        |row| row.get(0),
+    )?;
+    if already_undone {
+        return Err(StoreError::EventAlreadyUndone(target_event_id.to_owned()));
+    }
+
+    let sequence = next_sequence(transaction)?;
+    transaction.execute(
+        "INSERT INTO events
+            (sequence, event_id, entry_id, revision, kind, target_event_id)
+         VALUES (?1, ?2, ?3, ?4, 'undo', ?5)",
+        params![
+            sequence,
+            event_id(sequence),
+            entry_id,
+            revision,
+            target_event_id,
+        ],
+    )?;
+    Ok(())
+}
