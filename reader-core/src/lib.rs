@@ -9,12 +9,16 @@ use std::path::Path;
 mod anchors;
 mod document;
 mod markdown;
+mod sync;
 pub use anchors::{ReadingPosition, ReadingPositionLookup};
 pub use document::{
     Document, DocumentBlock, DocumentBlockKind, DocumentLink, DocumentPart, DocumentPositionError,
     DocumentPositionMapping, DocumentPositionNotice,
 };
 use markdown::parse_edition;
+pub use sync::{
+    SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncProjection, SyncReadSource, SyncState,
+};
 
 const SCHEMA_VERSION: i64 = 2;
 

@@ -1,4 +1,5 @@
 pub use reader_core as data;
+pub mod research;
 
 #[cfg(feature = "desktop")]
 mod desktop;
