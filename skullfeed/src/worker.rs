@@ -646,7 +646,8 @@ fn attributed_output(job: &ResearchJob, query: &str, inference: &InferenceOutcom
     output.into_bytes()
 }
 
-fn json_string(output: &mut String, value: &str) {
+/// Appends a JSON-escaped string value to an existing JSON document.
+pub fn json_string(output: &mut String, value: &str) {
     output.push('"');
     for character in value.chars() {
         match character {
