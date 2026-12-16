@@ -1,10 +1,21 @@
 [package]
 name = "skullfeed"
-description = "Swipe-based reader for book summaries and research papers (stage-0 placeholder)"
+description = "Native swipe-based reader for book summaries and research papers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["desktop"]
+desktop = ["worldrunner/scene-viewer", "worldrunner/ui", "worldrunner/world"]
+
+[dependencies]
+reader_core = { path = "../reader-core" }
+worldrunner = { git = "ssh://git@github.com/acoliver/real-disunity.git", rev = "7922614d64e2fc91477ba1a9d3a69b1292a8def7", default-features = false, features = ["scene"] }
+
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = {version = "0.30.13", default-features = false, features = ["android-native-activity"]}

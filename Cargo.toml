@@ -1,5 +1,5 @@
 [workspace]
-members = ["skullfeed", "xtask"]
+members = ["skullfeed", "xtask", "reader-core"]
 resolver = "2"
 
 [workspace.package]

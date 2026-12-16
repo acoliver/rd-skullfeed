@@ -1,0 +1,16 @@
+[package]
+name = "reader_core"
+version = "0.1.0"
+edition = "2021"
+license = "Proprietary"
+publish = false
+
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+
+[lints]
+workspace = true
