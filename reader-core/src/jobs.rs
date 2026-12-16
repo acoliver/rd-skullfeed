@@ -101,6 +101,31 @@ pub(crate) fn dispatch(
     now: i64,
     lease_millis: i64,
 ) -> Result<Option<ResearchJob>, StoreError> {
+    dispatch_matching(connection, owner, now, lease_millis, None)
+}
+
+pub(crate) fn dispatch_by_id(
+    connection: &mut Connection,
+    job_id: &str,
+    owner: &str,
+    now: i64,
+    lease_millis: i64,
+) -> Result<Option<ResearchJob>, StoreError> {
+    if job_id.is_empty() {
+        return Err(StoreError::InvalidResearchJob(
+            "job ID must be nonempty".to_owned(),
+        ));
+    }
+    dispatch_matching(connection, owner, now, lease_millis, Some(job_id))
+}
+
+fn dispatch_matching(
+    connection: &mut Connection,
+    owner: &str,
+    now: i64,
+    lease_millis: i64,
+    job_id: Option<&str>,
+) -> Result<Option<ResearchJob>, StoreError> {
     if owner.is_empty() || lease_millis <= 0 {
         return Err(StoreError::InvalidResearchJob(
             "owner must be nonempty and lease duration must be positive".to_owned(),
@@ -119,14 +144,16 @@ pub(crate) fn dispatch(
                SELECT 1 FROM entries
                WHERE entries.entry_id = research_jobs.content_id
                  AND entries.revision = research_jobs.revision
-           )",
-        [],
+           )
+           AND (?1 IS NULL OR job_id = ?1)",
+        [job_id],
     )?;
     transaction.execute(
         "UPDATE research_jobs SET status = 'exhausted'
          WHERE status IN ('queued', 'running') AND attempt >= max_attempts
-           AND (status = 'queued' OR deadline <= ?1)",
-        [now],
+           AND (status = 'queued' OR deadline <= ?1)
+           AND (?2 IS NULL OR job_id = ?2)",
+        params![now, job_id],
     )?;
 
     let job_id: Option<String> = transaction
@@ -134,8 +161,9 @@ pub(crate) fn dispatch(
             "SELECT job_id FROM research_jobs
              WHERE attempt < max_attempts
                AND (status = 'queued' OR (status = 'running' AND deadline <= ?1))
+               AND (?2 IS NULL OR job_id = ?2)
              ORDER BY rowid LIMIT 1",
-            [now],
+            params![now, job_id],
             |row| row.get(0),
         )
         .optional()?;

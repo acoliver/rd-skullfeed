@@ -262,3 +262,31 @@ fn concurrent_dispatchers_cannot_claim_the_same_attempt() {
         .count();
     assert_eq!(claims, 1);
 }
+
+#[test]
+fn scoped_dispatch_claims_only_the_named_job() {
+    let db = TestDb::new();
+    let (mut store, entry_id) = imported_store(&db);
+    assert_eq!(store.entry_revision(&entry_id).unwrap(), 1);
+    store
+        .enqueue_research_job("unrelated", "summarize", &entry_id, 1, 2)
+        .unwrap();
+    store
+        .enqueue_research_job("requested", "summarize", &entry_id, 1, 2)
+        .unwrap();
+
+    let claimed = store
+        .dispatch_research_job_by_id("requested", "worker", 100, 60)
+        .unwrap()
+        .expect("requested job is eligible");
+    assert_eq!(claimed.id, "requested");
+    assert_eq!(claimed.status, ResearchJobStatus::Running);
+    assert_eq!(
+        store.research_job("unrelated").unwrap().status,
+        ResearchJobStatus::Queued
+    );
+    assert!(store
+        .dispatch_research_job_by_id("missing", "worker", 100, 60)
+        .unwrap()
+        .is_none());
+}
