@@ -87,6 +87,8 @@ fn checkpoints_resume_after_restart_and_retry_budget_is_enforced() {
     assert_eq!(first.owner.as_deref(), Some("worker-a"));
     assert_eq!(first.attempt, 1);
     assert_eq!(first.deadline, Some(110));
+    store.validate_research_lease(&first, 101).unwrap();
+    assert_eq!(store.research_job("job-1").unwrap(), first);
     store
         .checkpoint_research_job("job-1", "worker-a", 1, "section:3", 105)
         .expect("persist checkpoint");
@@ -98,6 +100,11 @@ fn checkpoints_resume_after_restart_and_retry_budget_is_enforced() {
         .unwrap()
         .expect("recover expired job");
     assert_eq!(resumed.attempt, 2);
+    assert!(matches!(
+        store.cancel_research_attempt(&first, 111),
+        Err(StoreError::StaleResearchAttempt(_))
+    ));
+    assert_eq!(store.research_job("job-1").unwrap(), resumed);
     assert_eq!(resumed.cursor.as_deref(), Some("section:3"));
     assert!(matches!(
         store.checkpoint_research_job("job-1", "worker-a", 1, "stale", 111),

@@ -1,6 +1,7 @@
 pub use reader_core as data;
 pub mod inference;
 pub mod research;
+pub mod worker;
 
 #[cfg(feature = "desktop")]
 mod desktop;
