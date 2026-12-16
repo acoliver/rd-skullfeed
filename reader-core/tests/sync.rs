@@ -1,10 +1,11 @@
 use reader_core::{
-    Action, ReadingPosition, ReadingPositionLookup, Store, StoreError, SyncBatch, SyncError,
-    SyncEvent, SyncEventKind, SyncReadSource, SyncState,
+    Action, PendingSyncEvent, ReadingPosition, ReadingPositionLookup, Store, StoreError, SyncBatch,
+    SyncError, SyncEvent, SyncEventKind, SyncReadSource, SyncState,
 };
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 const EDITION: &str = include_str!("../../dev-docs/sample-edition.md");
@@ -434,7 +435,9 @@ fn schema_v1_and_v2_migrations_preserve_existing_store_data() {
         let legacy = Connection::open(db.path()).expect("open legacy database");
         legacy
             .execute_batch(
-                "DROP TABLE sync_event_parents;
+                "DROP TABLE local_sync_outbox;
+                 ALTER TABLE sync_metadata DROP COLUMN device_id;
+                 DROP TABLE sync_event_parents;
                  DROP TABLE sync_events;
                  DROP TABLE sync_metadata;",
             )
@@ -458,7 +461,12 @@ fn schema_v1_and_v2_migrations_preserve_existing_store_data() {
             .find(|entry| entry.id == entry_id)
             .unwrap();
         assert!(entry.saved);
-        assert_eq!(migrated.sync_state().unwrap(), SyncState::default());
+        let sync_state = migrated.sync_state().unwrap();
+        assert_eq!(sync_state.cursor(), 0);
+        assert_eq!(sync_state.events().count(), events.len());
+        let pending = migrated.pending_sync_events().unwrap();
+        assert_eq!(pending.len(), events.len());
+        assert_eq!(pending[0].event.kind, SyncEventKind::Action(Action::Save));
         if version == 2 {
             assert_eq!(
                 migrated.reading_position(&entry_id, 1).unwrap(),
@@ -468,4 +476,359 @@ fn schema_v1_and_v2_migrations_preserve_existing_store_data() {
             assert_eq!(migrated.reading_position(&entry_id, 1).unwrap(), None);
         }
     }
+}
+
+#[test]
+fn local_actions_are_durable_ordered_and_acknowledged_by_wire_id() {
+    let db = TestDb::new();
+    let (local_event_id, first_pending) = {
+        let mut store = Store::open(db.path()).expect("open store");
+        store.import(EDITION.as_bytes()).expect("import edition");
+        let entry_id = store.entries().unwrap()[0].id.clone();
+        store.apply(&entry_id, Action::Save).expect("save entry");
+        let local_event_id = store.events().unwrap()[0].id.clone();
+        let first_pending = store.pending_sync_events().expect("read outbox");
+        (local_event_id, first_pending)
+    };
+
+    assert_eq!(first_pending.len(), 1);
+    let first = &first_pending[0];
+    assert_ne!(first.event.id, local_event_id);
+    assert_eq!(first.sequence, 1);
+    assert_eq!(first.base_cursor, 0);
+    assert_eq!(first.event.kind, SyncEventKind::Action(Action::Save));
+    assert_eq!(first.device_id.len(), 36);
+
+    let mut reopened = Store::open(db.path()).expect("reopen store");
+    assert_eq!(reopened.pending_sync_events().unwrap(), first_pending);
+    let inbound = event("remote-event", "remote-entry", &[], Action::Skip);
+    reopened
+        .reconcile_sync_batch(&batch(0, 8, vec![inbound]))
+        .expect("apply inbound event");
+    assert_eq!(reopened.pending_sync_events().unwrap(), first_pending);
+
+    let entry_id = reopened.entries().unwrap()[0].id.clone();
+    reopened.apply(&entry_id, Action::Read).expect("read entry");
+    let pending = reopened.pending_sync_events().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1].sequence, 2);
+    assert_eq!(pending[1].base_cursor, 8);
+    assert!(pending[1].event.causal_parents.contains(&first.event.id));
+    assert!(pending[1]
+        .event
+        .causal_parents
+        .contains(&"remote-event".to_owned()));
+
+    reopened
+        .acknowledge_sync_event(&first.event.id)
+        .expect("ack first event");
+    reopened
+        .acknowledge_sync_event(&first.event.id)
+        .expect("repeat acknowledgment");
+    assert_eq!(
+        reopened
+            .pending_sync_events()
+            .unwrap()
+            .iter()
+            .map(|pending| pending.event.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![pending[1].event.id.as_str()]
+    );
+    assert_eq!(reopened.events().unwrap()[0].id, local_event_id);
+    assert!(reopened.entries().unwrap()[0].saved);
+    drop(reopened);
+
+    let mut reopened = Store::open(db.path()).expect("reopen after acknowledgment");
+    assert_eq!(reopened.pending_sync_events().unwrap().len(), 1);
+    reopened
+        .acknowledge_sync_event(&first.event.id)
+        .expect("repeat persisted acknowledgment");
+    assert_eq!(reopened.pending_sync_events().unwrap().len(), 1);
+}
+
+#[test]
+fn local_undo_is_mapped_to_wire_ids_and_is_atomic_with_sync_history() {
+    let db = TestDb::new();
+    let mut store = Store::open(db.path()).expect("open store");
+    store.import(EDITION.as_bytes()).expect("import edition");
+    let entry_id = store.entries().unwrap()[0].id.clone();
+    store.apply(&entry_id, Action::Save).expect("save entry");
+    let save = store.pending_sync_events().unwrap()[0].clone();
+    store.undo().expect("undo save");
+
+    let pending = store.pending_sync_events().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(
+        pending[1].event.kind,
+        SyncEventKind::Undo {
+            target_event_id: save.event.id.clone()
+        }
+    );
+    assert!(pending[1].event.causal_parents.contains(&save.event.id));
+    assert!(!store.entries().unwrap()[0].saved);
+}
+
+#[test]
+fn local_event_and_outbox_roll_back_together_and_survive_restart() {
+    let db = TestDb::new();
+    let mut store = Store::open(db.path()).expect("open store");
+    store.import(EDITION.as_bytes()).expect("import edition");
+    let entry_id = store.entries().unwrap()[0].id.clone();
+    let connection = Connection::open(db.path()).expect("open trigger connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_outbox_insert
+             BEFORE INSERT ON local_sync_outbox
+             BEGIN
+                SELECT RAISE(ABORT, 'injected outbox failure');
+             END;",
+        )
+        .expect("install outbox failure trigger");
+
+    assert!(store.apply(&entry_id, Action::Save).is_err());
+    assert_eq!(store.events().unwrap().len(), 0);
+    assert_eq!(store.pending_sync_events().unwrap().len(), 0);
+    assert_eq!(store.sync_state().unwrap().events().count(), 0);
+
+    connection
+        .execute_batch("DROP TRIGGER fail_outbox_insert;")
+        .expect("remove failure trigger");
+    store
+        .apply(&entry_id, Action::Save)
+        .expect("save after rollback");
+    let pending = store.pending_sync_events().unwrap();
+    drop(store);
+
+    let reopened = Store::open(db.path()).expect("reopen store");
+    assert_eq!(reopened.pending_sync_events().unwrap(), pending);
+    assert_eq!(reopened.events().unwrap().len(), 1);
+    assert!(reopened.entries().unwrap()[0].saved);
+}
+
+#[test]
+fn concurrent_store_actions_receive_unique_sequences_and_causal_order() {
+    let db = TestDb::new();
+    let mut store = Store::open(db.path()).expect("open store");
+    store.import(EDITION.as_bytes()).expect("import edition");
+    let entry_id = store.entries().unwrap()[0].id.clone();
+    drop(store);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let workers = (0..2)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            let path = db.path().to_owned();
+            let entry_id = entry_id.clone();
+            std::thread::spawn(move || {
+                let mut store = Store::open(&path).expect("open concurrent store");
+                barrier.wait();
+                store.apply(&entry_id, Action::Open).expect("record action");
+            })
+        })
+        .collect::<Vec<_>>();
+    for worker in workers {
+        worker.join().expect("concurrent action thread");
+    }
+
+    let store = Store::open(db.path()).expect("reopen concurrent store");
+    let pending = store.pending_sync_events().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].sequence, 1);
+    assert_eq!(pending[1].sequence, 2);
+    assert_ne!(pending[0].event.id, pending[1].event.id);
+    assert!(pending[1]
+        .event
+        .causal_parents
+        .contains(&pending[0].event.id));
+}
+
+#[test]
+fn schema_v3_migration_backfills_local_actions_without_uploading_inbound_events() {
+    let db = TestDb::new();
+    let mut store = Store::open(db.path()).expect("open store");
+    store.import(EDITION.as_bytes()).expect("import edition");
+    let entry_id = store.entries().unwrap()[0].id.clone();
+    store.apply(&entry_id, Action::Save).expect("save entry");
+    store.undo().expect("undo local action");
+    let local_event_ids = store
+        .events()
+        .unwrap()
+        .into_iter()
+        .map(|event| event.id)
+        .collect::<Vec<_>>();
+    store
+        .reconcile_sync_batch(&batch(
+            0,
+            4,
+            vec![event("inbound-v3", "remote-entry", &[], Action::Skip)],
+        ))
+        .expect("store inbound event");
+    drop(store);
+
+    let legacy = Connection::open(db.path()).expect("open v3 database");
+    legacy
+        .execute_batch(
+            "DROP TABLE local_sync_outbox;
+             DELETE FROM sync_event_parents;
+             DELETE FROM sync_events WHERE event_id <> 'inbound-v3';
+             ALTER TABLE sync_metadata DROP COLUMN device_id;
+             PRAGMA user_version = 3;",
+        )
+        .expect("restore v3 schema");
+    drop(legacy);
+
+    let migrated = Store::open(db.path()).expect("migrate v3 store");
+    let pending = migrated.pending_sync_events().expect("backfilled outbox");
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].event.kind, SyncEventKind::Action(Action::Save));
+    assert_ne!(pending[0].event.id, local_event_ids[0]);
+    assert_eq!(
+        pending[1].event.kind,
+        SyncEventKind::Undo {
+            target_event_id: pending[0].event.id.clone()
+        }
+    );
+    assert_eq!(
+        migrated
+            .events()
+            .unwrap()
+            .into_iter()
+            .map(|event| event.id)
+            .collect::<Vec<_>>(),
+        local_event_ids
+    );
+    assert!(migrated
+        .sync_state()
+        .unwrap()
+        .events()
+        .any(|event| event.id == "inbound-v3"));
+    assert!(!migrated.entries().unwrap()[0].saved);
+}
+
+struct StoreExchange {
+    first_entry_id: String,
+    second_entry_id: String,
+    save_local_id: String,
+    first_pending: Vec<PendingSyncEvent>,
+    second_pending: Vec<PendingSyncEvent>,
+}
+
+fn prepare_store_exchange(first_db: &TestDb, second_db: &TestDb) -> StoreExchange {
+    let mut first = Store::open(first_db.path()).expect("open first store");
+    let mut second = Store::open(second_db.path()).expect("open second store");
+    first
+        .import(EDITION.as_bytes())
+        .expect("import into first store");
+    second
+        .import(EDITION.as_bytes())
+        .expect("import into second store");
+    let entries = first.entries().expect("first entries");
+    let first_entry_id = entries[0].id.clone();
+    let second_entry_id = entries[1].id.clone();
+    first
+        .apply(&first_entry_id, Action::Save)
+        .expect("save on first store");
+    let save_local_id = first.events().unwrap()[0].id.clone();
+    first
+        .apply(&first_entry_id, Action::Skip)
+        .expect("skip on first store");
+    second
+        .apply(&first_entry_id, Action::Unsave)
+        .expect("unsave on second store");
+    second
+        .apply(&first_entry_id, Action::Read)
+        .expect("read on second store");
+    StoreExchange {
+        first_entry_id,
+        second_entry_id,
+        save_local_id,
+        first_pending: first.pending_sync_events().expect("first outbox"),
+        second_pending: second.pending_sync_events().expect("second outbox"),
+    }
+}
+
+#[test]
+fn independent_stores_converge_after_reversed_delivery_lost_ack_and_targeted_undo() {
+    let first_db = TestDb::new();
+    let second_db = TestDb::new();
+    let StoreExchange {
+        first_entry_id,
+        second_entry_id,
+        save_local_id,
+        first_pending,
+        second_pending,
+    } = prepare_store_exchange(&first_db, &second_db);
+
+    let mut exchanged = first_pending
+        .iter()
+        .chain(&second_pending)
+        .map(|pending| pending.event.clone())
+        .collect::<Vec<_>>();
+    exchanged.reverse();
+    let exchange = batch(0, exchanged.len() as u64, exchanged);
+    {
+        let mut first = Store::open(first_db.path()).expect("reopen first store");
+        let mut second = Store::open(second_db.path()).expect("reopen second store");
+        first
+            .reconcile_sync_batch(&exchange)
+            .expect("deliver reversed envelopes to first store");
+        second
+            .reconcile_sync_batch(&exchange)
+            .expect("deliver reversed envelopes to second store");
+    }
+
+    let mut first = Store::open(first_db.path()).expect("reopen after lost acknowledgment");
+    assert_eq!(
+        first.pending_sync_events().expect("unacknowledged outbox"),
+        first_pending
+    );
+    first
+        .reconcile_sync_batch(&exchange)
+        .expect("replay after lost acknowledgment");
+    let before_undo = first.entries().expect("entries before undo");
+    let first_entry = before_undo
+        .iter()
+        .find(|entry| entry.id == first_entry_id)
+        .expect("first occurrence before undo");
+    assert!(first_entry.saved);
+    assert!(first_entry.read);
+    assert!(!first_entry.queued);
+    first
+        .undo_event(&save_local_id)
+        .expect("undo only the original save");
+    let undo = first
+        .pending_sync_events()
+        .expect("outbox after undo")
+        .into_iter()
+        .find(|pending| matches!(pending.event.kind, SyncEventKind::Undo { .. }))
+        .expect("undo envelope");
+    let undo_batch = batch(
+        exchange.next_cursor,
+        exchange.next_cursor + 1,
+        vec![undo.event],
+    );
+
+    let mut second = Store::open(second_db.path()).expect("reopen second store");
+    second
+        .reconcile_sync_batch(&undo_batch)
+        .expect("deliver targeted undo");
+    first
+        .reconcile_sync_batch(&undo_batch)
+        .expect("confirm targeted undo");
+
+    let first_entries = first.entries().expect("first projected entries");
+    let second_entries = second.entries().expect("second projected entries");
+    assert_eq!(first_entries, second_entries);
+    let first_entry = first_entries
+        .iter()
+        .find(|entry| entry.id == first_entry_id)
+        .expect("first occurrence");
+    assert!(!first_entry.saved);
+    assert!(first_entry.read);
+    assert!(!first_entry.queued);
+    let untouched_entry = first_entries
+        .iter()
+        .find(|entry| entry.id == second_entry_id)
+        .expect("second occurrence");
+    assert!(!untouched_entry.saved && !untouched_entry.read && untouched_entry.queued);
 }

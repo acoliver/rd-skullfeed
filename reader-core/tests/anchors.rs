@@ -164,6 +164,8 @@ fn version_one_database_is_migrated_to_reading_positions() {
         connection
             .execute_batch(
                 "DROP TABLE reading_positions;
+                 DROP TABLE local_sync_outbox;
+                 ALTER TABLE sync_metadata DROP COLUMN device_id;
                  DROP TABLE sync_event_parents;
                  DROP TABLE sync_events;
                  DROP TABLE sync_metadata;
@@ -177,7 +179,7 @@ fn version_one_database_is_migrated_to_reading_positions() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read schema version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     drop(connection);
     assert_eq!(
         reopened

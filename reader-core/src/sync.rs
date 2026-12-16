@@ -1,5 +1,5 @@
 use crate::Action;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 /// An event exchanged between offline reader installations.
@@ -11,6 +11,15 @@ pub struct SyncEvent {
     /// Direct causal predecessors observed by the device creating this event.
     pub causal_parents: Vec<String>,
     pub kind: SyncEventKind,
+}
+
+/// A local sync event awaiting acknowledgment from its remote sync service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSyncEvent {
+    pub device_id: String,
+    pub sequence: i64,
+    pub base_cursor: u64,
+    pub event: SyncEvent,
 }
 
 /// The durable change represented by a synchronization event.
@@ -221,8 +230,8 @@ impl SyncState {
         })
     }
 
-    /// Recomputes the current independent fields for one occurrence from history.
-    pub fn projection(&self, entry_id: &str) -> SyncProjection {
+    /// Recomputes current independent fields for all occurrences from validated history.
+    pub(crate) fn projections(&self) -> HashMap<String, SyncProjection> {
         let undone = self
             .events
             .values()
@@ -230,52 +239,175 @@ impl SyncState {
                 SyncEventKind::Undo { target_event_id } => Some(target_event_id.as_str()),
                 SyncEventKind::Action(_) | SyncEventKind::ReadState { .. } => None,
             })
-            .collect::<BTreeSet<_>>();
-
-        let active = self
-            .events
-            .values()
-            .filter(|event| event.entry_id == entry_id && !undone.contains(event.id.as_str()))
-            .collect::<Vec<_>>();
-
-        let mut projection = SyncProjection::default();
-        let mut save_events = Vec::new();
-        let mut manual_read_events = Vec::new();
-        let mut automatic_read_events = Vec::new();
-
-        for event in active {
-            match &event.kind {
-                SyncEventKind::Action(Action::Save) => {
-                    projection.queued = false;
-                    save_events.push((event, true));
-                }
-                SyncEventKind::Action(Action::Unsave) => save_events.push((event, false)),
-                SyncEventKind::Action(Action::Skip | Action::More) => {
-                    projection.queued = false;
-                }
-                SyncEventKind::Action(Action::Read) => manual_read_events.push((event, true)),
-                SyncEventKind::Action(Action::Unread) => manual_read_events.push((event, false)),
-                SyncEventKind::ReadState { read, source } => match source {
-                    SyncReadSource::Manual => manual_read_events.push((event, *read)),
-                    SyncReadSource::Automatic => automatic_read_events.push((event, *read)),
-                },
-                SyncEventKind::Action(Action::Open) | SyncEventKind::Undo { .. } => {}
+            .collect::<HashSet<_>>();
+        let mut builder = ProjectionBuilder::default();
+        for event in self.events.values() {
+            if !undone.contains(event.id.as_str()) {
+                builder.include(event);
             }
         }
-
-        if let Some(saved) = resolve_field(&save_events, &self.events, true) {
-            projection.saved = saved;
-        }
-        let read_events = if manual_read_events.is_empty() {
-            &automatic_read_events
-        } else {
-            &manual_read_events
-        };
-        if let Some(read) = resolve_field(read_events, &self.events, false) {
-            projection.read = read;
-        }
-        projection
+        builder.finish(&self.events)
     }
+
+    /// Recomputes the current independent fields for one occurrence from history.
+    pub fn projection(&self, entry_id: &str) -> SyncProjection {
+        let mut projections = self.projections();
+        projections.remove(entry_id).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ProjectionField {
+    Saved,
+    ManualRead,
+    AutomaticRead,
+}
+
+#[derive(Default)]
+struct ProjectionBuilder<'a> {
+    projections: HashMap<String, SyncProjection>,
+    candidates: HashMap<(&'a str, ProjectionField), Vec<(&'a SyncEvent, bool)>>,
+    writer_fields: HashMap<&'a str, (&'a str, ProjectionField)>,
+}
+
+impl<'a> ProjectionBuilder<'a> {
+    fn include(&mut self, event: &'a SyncEvent) {
+        match &event.kind {
+            SyncEventKind::Action(Action::Save) => {
+                self.projections
+                    .entry(event.entry_id.clone())
+                    .or_default()
+                    .queued = false;
+                self.add_candidate(event, ProjectionField::Saved, true);
+            }
+            SyncEventKind::Action(Action::Unsave) => {
+                self.add_candidate(event, ProjectionField::Saved, false);
+            }
+            SyncEventKind::Action(Action::Skip | Action::More) => {
+                self.projections
+                    .entry(event.entry_id.clone())
+                    .or_default()
+                    .queued = false;
+            }
+            SyncEventKind::Action(Action::Read) => {
+                self.add_candidate(event, ProjectionField::ManualRead, true);
+            }
+            SyncEventKind::Action(Action::Unread) => {
+                self.add_candidate(event, ProjectionField::ManualRead, false);
+            }
+            SyncEventKind::ReadState { read, source } => {
+                let field = match source {
+                    SyncReadSource::Manual => ProjectionField::ManualRead,
+                    SyncReadSource::Automatic => ProjectionField::AutomaticRead,
+                };
+                self.add_candidate(event, field, *read);
+            }
+            SyncEventKind::Action(Action::Open) | SyncEventKind::Undo { .. } => {}
+        }
+    }
+
+    fn add_candidate(&mut self, event: &'a SyncEvent, field: ProjectionField, value: bool) {
+        let entry_id = event.entry_id.as_str();
+        self.candidates
+            .entry((entry_id, field))
+            .or_default()
+            .push((event, value));
+        self.writer_fields
+            .insert(event.id.as_str(), (entry_id, field));
+    }
+
+    fn finish(
+        mut self,
+        events: &'a BTreeMap<String, SyncEvent>,
+    ) -> HashMap<String, SyncProjection> {
+        let repeated_fields = self
+            .candidates
+            .iter()
+            .filter_map(|(field, writes)| (writes.len() > 1).then_some(*field))
+            .collect::<HashSet<_>>();
+        let superseded = superseded_field_writers(events, &self.writer_fields, &repeated_fields);
+        let manual_read_entries = self
+            .candidates
+            .keys()
+            .filter_map(|(entry_id, field)| {
+                (*field == ProjectionField::ManualRead).then_some(*entry_id)
+            })
+            .collect::<HashSet<_>>();
+        for ((entry_id, field), writes) in self.candidates {
+            if field == ProjectionField::AutomaticRead && manual_read_entries.contains(entry_id) {
+                continue;
+            }
+            if let Some(value) = resolve_candidate_group(field, &writes, &superseded) {
+                let projection = self.projections.entry(entry_id.to_owned()).or_default();
+                match field {
+                    ProjectionField::Saved => projection.saved = value,
+                    ProjectionField::ManualRead | ProjectionField::AutomaticRead => {
+                        projection.read = value;
+                    }
+                }
+            }
+        }
+        self.projections
+    }
+}
+
+fn resolve_candidate_group(
+    field: ProjectionField,
+    candidates: &[(&SyncEvent, bool)],
+    superseded: &HashSet<&str>,
+) -> Option<bool> {
+    candidates
+        .iter()
+        .filter(|(event, _)| !superseded.contains(event.id.as_str()))
+        .max_by(|(left_event, left_value), (right_event, right_value)| {
+            if field == ProjectionField::Saved {
+                left_value
+                    .cmp(right_value)
+                    .then_with(|| left_event.id.cmp(&right_event.id))
+            } else {
+                left_event.id.cmp(&right_event.id)
+            }
+        })
+        .map(|(_, value)| *value)
+}
+
+fn superseded_field_writers<'a>(
+    events: &'a BTreeMap<String, SyncEvent>,
+    writer_fields: &HashMap<&'a str, (&'a str, ProjectionField)>,
+    repeated_fields: &HashSet<(&'a str, ProjectionField)>,
+) -> HashSet<&'a str> {
+    let mut superseded = HashSet::new();
+    for (&writer_id, &field_key) in writer_fields {
+        if !repeated_fields.contains(&field_key) {
+            continue;
+        }
+        let mut pending = events[writer_id]
+            .causal_parents
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let mut visited = HashSet::new();
+        while let Some(ancestor_id) = pending.pop() {
+            if !visited.insert(ancestor_id) {
+                continue;
+            }
+            // This writer's own scan accounts for any earlier same-field candidates.
+            if writer_fields
+                .get(ancestor_id)
+                .is_some_and(|ancestor_field| *ancestor_field == field_key)
+            {
+                superseded.insert(ancestor_id);
+            } else {
+                pending.extend(
+                    events[ancestor_id]
+                        .causal_parents
+                        .iter()
+                        .map(String::as_str),
+                );
+            }
+        }
+    }
+    superseded
 }
 
 fn normalize_batch_events(batch: &SyncBatch) -> Result<BTreeMap<String, SyncEvent>, SyncError> {
@@ -434,25 +566,4 @@ fn predecessors<'a>(
         }
     }
     seen
-}
-
-fn resolve_field(
-    candidates: &[(&SyncEvent, bool)],
-    events: &BTreeMap<String, SyncEvent>,
-    prefer_true_for_concurrent_ties: bool,
-) -> Option<bool> {
-    let superseded = predecessors(events, candidates.iter().map(|(event, _)| *event));
-    candidates
-        .iter()
-        .filter(|(event, _)| !superseded.contains(event.id.as_str()))
-        .max_by(|(left_event, left_value), (right_event, right_value)| {
-            if prefer_true_for_concurrent_ties {
-                left_value
-                    .cmp(right_value)
-                    .then_with(|| left_event.id.cmp(&right_event.id))
-            } else {
-                left_event.id.cmp(&right_event.id)
-            }
-        })
-        .map(|(_, value)| *value)
 }
