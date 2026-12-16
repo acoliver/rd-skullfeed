@@ -1,14 +1,10 @@
-//! Stage-0 placeholder. The real reader lands with stage 1 of the delivery plan;
-//! the crate exists so the workspace and the verification gates build today.
+pub use reader_core as data;
 
-pub fn placeholder() -> &'static str {
-    "skullfeed reader is not implemented yet"
-}
+#[cfg(feature = "desktop")]
+mod desktop;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn placeholder_states_not_implemented() {
-        assert!(super::placeholder().contains("not implemented"));
-    }
-}
+#[cfg(target_os = "android")]
+pub use desktop::run_android;
+#[cfg(feature = "desktop")]
+#[cfg(not(target_os = "android"))]
+pub use desktop::run_desktop;

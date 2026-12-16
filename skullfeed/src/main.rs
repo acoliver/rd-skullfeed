@@ -1,5 +1,6 @@
-// Window/offscreen harnesses will drive this binary; a real desktop app lands with stage 1.
 fn main() {
-    eprintln!("skullfeed: not implemented yet");
-    std::process::exit(1);
+    if let Err(error) = skullfeed::run_desktop() {
+        eprintln!("skullfeed: {error}");
+        std::process::exit(1);
+    }
 }
