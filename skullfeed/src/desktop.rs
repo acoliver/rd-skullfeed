@@ -1025,6 +1025,12 @@ impl Reader {
                     } else {
                         None
                     };
+                    if self.cancelled_pointer {
+                        // Focus loss cancels router capture, including the position used for hit testing.
+                        if let Some(position) = self.last_pointer {
+                            self.route_pointer(PointerEvent::Moved(position), host)?;
+                        }
+                    }
                     self.cancelled_pointer = false;
                     self.route_pointer(event, host)?;
                 } else if button == PointerButton::Left && !pressed {
@@ -1416,7 +1422,7 @@ fn panel_geometry(size: Vec2, color: [f32; 4]) -> Result<UiGeometry, Box<dyn Err
 }
 
 fn swipe_threshold_crossed(start: [f64; 2], end: [f64; 2]) -> bool {
-    (end[0] - start[0]).abs() >= 9.0 || (end[1] - start[1]).abs() >= 9.0
+    swipe_command(start, end).is_some()
 }
 
 fn swipe_command(start: [f64; 2], end: [f64; 2]) -> Option<Command> {
@@ -1475,13 +1481,22 @@ fn store_at(directory: &Path) -> Result<Store, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_imported_text, swipe_command, Command, FontBook, UiLimits,
+        display_imported_text, swipe_command, swipe_threshold_crossed, Command, FontBook,
+        PointerButton, PointerEvent, Reader, Store, UiAction, UiLimits, Vec2,
         UNSUPPORTED_IMPORTED_CONTENT,
     };
-    use std::error::Error;
+    use std::{
+        error::Error,
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn pointer_swipe_directions_match_deck_actions() {
+        assert!(!swipe_threshold_crossed([200.0, 200.0], [210.0, 200.0]));
+        assert!(swipe_threshold_crossed([200.0, 200.0], [270.0, 200.0]));
         assert!(matches!(
             swipe_command([200.0, 200.0], [280.0, 205.0]),
             Some(Command::OpenMore)
@@ -1517,5 +1532,69 @@ mod tests {
             "An imported summary with an unsupported glyph 🦴."
         );
         Ok(())
+    }
+
+    #[test]
+    fn router_pointer_hits_undo_and_open_in_the_reader_world() {
+        let database = std::env::temp_dir().join(format!(
+            "skullfeed-ui-router-{}-{}.sqlite3",
+            std::process::id(),
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut store = Store::open(&database).expect("create test store");
+        store
+            .import(include_bytes!("../../dev-docs/sample-edition.md"))
+            .expect("import sample edition");
+        let mut reader = Reader::new(store).expect("construct actual reader world");
+        let layout = reader.layout().expect("resolve reader UI layout");
+
+        for key in ["UNDO", "OPEN"] {
+            let object = reader.button_object(key).expect("button exists");
+            let rect = layout.rect(object).expect("button has a resolved UI rect");
+            let corners = rect.screen_corners.expect("button is on screen");
+            let point = corners.iter().fold(Vec2::ZERO, |sum, corner| sum + *corner) / 4.0;
+            let position = [
+                f64::from(point.x),
+                f64::from(layout.viewport.y) - f64::from(point.y),
+            ];
+            println!("{key} hit center in {:?}: {position:?}", layout.viewport);
+
+            reader
+                .router
+                .pointer(&reader.world, &layout, PointerEvent::Moved(position))
+                .expect("move pointer to button");
+            reader
+                .router
+                .pointer(
+                    &reader.world,
+                    &layout,
+                    PointerEvent::Button {
+                        button: PointerButton::Left,
+                        pressed: true,
+                    },
+                )
+                .expect("press button");
+            let response = reader
+                .router
+                .pointer(
+                    &reader.world,
+                    &layout,
+                    PointerEvent::Button {
+                        button: PointerButton::Left,
+                        pressed: false,
+                    },
+                )
+                .expect("release button");
+            assert!(
+                response
+                    .actions
+                    .iter()
+                    .any(|action| matches!(action, UiAction::Activated { object: hit } if *hit == object)),
+                "UiRouter did not activate {key} at its actual resolved layout center: {position:?}"
+            );
+        }
+
+        drop(reader);
+        fs::remove_file(database).expect("remove test database");
     }
 }

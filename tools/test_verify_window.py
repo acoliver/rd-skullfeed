@@ -6,7 +6,7 @@ import unittest
 import zlib
 from pathlib import Path
 
-from verify_window import SKIPPED_CARD_TITLE, assert_text
+from verify_window import SKIPPED_CARD_TITLE, assert_text, pointer_button_center
 from xwd_image import decode_xwd, frame_difference, write_png
 
 
@@ -118,6 +118,20 @@ class OcrAssertionTests(unittest.TestCase):
     def test_missing_visible_text_fails(self):
         with self.assertRaisesRegex(ValueError, "did not render expected text"):
             assert_text("deck", "a black window", "cadillac desert")
+
+
+class PointerTargetTests(unittest.TestCase):
+    def test_pointer_smoke_targets_match_deck_and_rail_layout_anchors(self):
+        self.assertEqual(pointer_button_center(1400, 900, "UNDO"), (178, 783))
+        self.assertEqual(pointer_button_center(1400, 900, "OPEN"), (588, 711))
+
+    def test_rejects_unknown_pointer_smoke_target(self):
+        with self.assertRaisesRegex(ValueError, "no pointer smoke target"):
+            pointer_button_center(1400, 900, "SAVE")
+
+    def test_rejects_invalid_window_size(self):
+        with self.assertRaisesRegex(ValueError, "invalid native window size"):
+            pointer_button_center(0, 900, "OPEN")
 
 
 def decode_xwd_from_pixels(rgb):
