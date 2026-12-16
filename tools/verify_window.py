@@ -29,6 +29,7 @@ FRAME_SETTLE_SECONDS = 0.4
 STATE_TIMEOUT = 60
 MIN_FRAME_DIFFERENCE = 0.001
 SKIPPED_CARD_TITLE = "the man who mistook his wife for a hat"
+POINTER_BUTTON_ANCHORS = {"UNDO": (0.035, 0.22, 0.13), "OPEN": (0.33, 0.51, 0.21)}
 
 
 def prerequisites():
@@ -71,7 +72,7 @@ def start_xvfb(xvfb_path: str, log_path: Path, environment: dict[str, str]):
             if socket_path.exists() or lock_path.exists():
                 continue
             process = subprocess.Popen(
-                [xvfb_path, f":{number}", "-screen", "0", SCREEN, "-nolisten", "tcp"],
+                [xvfb_path, f":{number}", "-screen", "0", SCREEN, "-noreset", "-nolisten", "tcp"],
                 cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             deadline = time.monotonic() + DISPLAY_START_TIMEOUT
@@ -125,6 +126,17 @@ def click(xdo: str, display: str, window_id: str, x: int, y: int):
     subprocess.run([xdo, "click", "--clearmodifiers", "1"],
                    env=environment, check=True, timeout=10)
     time.sleep(FRAME_SETTLE_SECONDS)
+
+
+def pointer_button_center(width: int, height: int, key_name: str) -> tuple[int, int]:
+    """Return physical top-left-origin coordinates for a desktop button anchor."""
+    if width < 1 or height < 1:
+        raise ValueError(f"invalid native window size {width}x{height}")
+    try:
+        left, right, bottom = POINTER_BUTTON_ANCHORS[key_name]
+    except KeyError as error:
+        raise ValueError(f"no pointer smoke target for button {key_name!r}") from error
+    return int((left + right) * 0.5 * width), int((1.0 - bottom) * height)
 
 
 def key(xdo: str, display: str, window_id: str, *keysyms: str):
@@ -349,6 +361,71 @@ def finish_reader(process, tools, display, window_id, log):
             f"reader.log (last 30 lines):\n{log_tail(log, 30)}")
 
 
+def run_pointer_smoke(output: Path, tools, binary: Path, display: str, log):
+    """Exercise Undo and Open through native pointer events in a clean reader store."""
+    data_temp = tempfile.TemporaryDirectory(prefix="skullfeed-pointer-data-")
+    data_dir = Path(data_temp.name)
+    reader_log = output / "reader-pointer.log"
+    process = None
+    try:
+        environment = display_environment(display, data_dir)
+        process = start_reader(binary, environment, reader_log)
+        window_id = wait_for_window(tools["xdotool"], display, process, reader_log, log)
+        width, height = window_center(tools["xdotool"], display, window_id)
+        if (width, height) != (1400, 900):
+            raise ValueError(f"pointer smoke window size was {width}x{height}, expected 1400x900")
+
+        deck_start = capture_state(
+            tools, display, window_id, output, "pointer-deck-start",
+            "cadillac desert", "card 1", "6 in deck")
+        key(tools["xdotool"], display, window_id, "Left")
+        deck_skipped = capture_state(
+            tools, display, window_id, output, "pointer-deck-after-skip",
+            "weirdest people", "5 in deck")
+        assert_frame_change(log, "pointer smoke setup Skip", deck_start, deck_skipped)
+
+        undo_position = pointer_button_center(width, height, "UNDO")
+        log(f"pointer smoke Undo at window-relative {undo_position}")
+        click(tools["xdotool"], display, window_id, *undo_position)
+        deck_undo = capture_state(
+            tools, display, window_id, output, "pointer-deck-after-undo",
+            "cadillac desert", "6 in deck")
+        assert_frame_change(log, "pointer Undo restores the skipped card",
+                            deck_skipped, deck_undo)
+        store = read_store(data_dir / "reader.sqlite3")
+        events = store["events"]
+        if [(event["kind"], event["action"]) for event in events] != [
+                ("action", "skip"), ("undo", None)]:
+            raise ValueError(f"pointer click on Undo did not persist Undo: {events!r}")
+        if events[1]["target_event_id"] != events[0]["event_id"]:
+            raise ValueError("pointer Undo did not target the preceding Skip")
+        if not title_entry(store, "Cadillac Desert")["queued"]:
+            raise ValueError("pointer Undo did not restore the skipped card to the deck")
+        log("verified native pointer Undo activation and persisted Skip target")
+
+        open_position = pointer_button_center(width, height, "OPEN")
+        log(f"pointer smoke Open at window-relative {open_position}")
+        click(tools["xdotool"], display, window_id, *open_position)
+        reader_open = capture_state(
+            tools, display, window_id, output, "pointer-reader-open",
+            "cadillac desert", "taxpayers", "mark read")
+        assert_frame_change(log, "pointer Open opens the current card",
+                            deck_undo, reader_open)
+        store = read_store(data_dir / "reader.sqlite3")
+        events = store["events"]
+        if [(event["kind"], event["action"]) for event in events] != [
+                ("action", "skip"), ("undo", None), ("action", "open")]:
+            raise ValueError(f"pointer click on Open did not persist Open: {events!r}")
+        log("verified native pointer Open activation and persisted Open event")
+
+        finish_reader(process, tools, display, window_id, reader_log)
+        process = None
+    finally:
+        if process is not None:
+            stop_process(process)
+        data_temp.cleanup()
+
+
 def run_case(output: Path, tools, binary: Path):
     """Drive the native app, assert rendered pages and persisted behavior."""
     xvfb_log = output / "xvfb.log"
@@ -494,6 +571,7 @@ def run_case(output: Path, tools, binary: Path):
             finish_reader(app, tools, display, window_id, restart_log)
             app = None
             log("restarted native reader exited normally")
+            run_pointer_smoke(output, tools, binary, display, log)
         finally:
             for process in (app, xvfb):
                 if process is not None:
