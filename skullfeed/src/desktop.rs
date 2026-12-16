@@ -1,3 +1,6 @@
+#[cfg(not(target_os = "android"))]
+pub(crate) mod offscreen;
+
 use crate::data::{Action, Entry, Store};
 use std::{collections::HashMap, error::Error, path::Path, sync::Arc};
 use worldrunner::glam::{UVec2, Vec2};
@@ -1495,16 +1498,20 @@ pub fn run_android(
 }
 
 fn run(start: ViewerStart, store: Store) -> Result<(), Box<dyn Error>> {
-    let scene = RenderScene::new(SceneParts {
-        resources: SceneResources::new(Vec::new(), Vec::new())?,
-        geometry: SceneGeometry::new(Vec::new(), Vec::new())?,
-        terrain: None,
-        effects: None,
-    })?;
+    let scene = empty_scene()?;
     let mut reader = Reader::new(store)?;
     let host = RetainedHost::new(scene, viewer_options())?;
     host.run(start, &mut reader)?;
     Ok(())
+}
+
+fn empty_scene() -> Result<RenderScene, Box<dyn Error>> {
+    Ok(RenderScene::new(SceneParts {
+        resources: SceneResources::new(Vec::new(), Vec::new())?,
+        geometry: SceneGeometry::new(Vec::new(), Vec::new())?,
+        terrain: None,
+        effects: None,
+    })?)
 }
 
 fn viewer_options() -> ViewerOptions {

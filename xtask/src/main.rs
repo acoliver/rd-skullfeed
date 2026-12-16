@@ -30,12 +30,12 @@ fn run() -> Result<()> {
                  check: format and strict Clippy\n\
                  build: all workspace targets\n\
                  test: all workspace targets\n\
-                 offscreen: headless render acceptance (pass --output DIR); not implemented yet\n\
+                 offscreen: headless render acceptance (pass --output DIR)\n\
                  window: Xvfb window harness (pass --output DIR)\n\
                  emulator: headless Android emulator gate (pass --apk PATH --component PACKAGE/ACTIVITY --output DIR)\n\
-                 ci: all gates; pass --output NEW_DIR\n\
+                 ci: Linux gates; pass --output NEW_DIR\n\
                  python-tests: tools unittest suite\n\
-                 Gates that need the un-built reader binary fail loudly; nothing is skipped."
+                 Run emulator separately for Android acceptance."
             );
             Ok(())
         }
@@ -43,10 +43,7 @@ fn run() -> Result<()> {
         "check" => check(),
         "build" => cargo(&["build", "--workspace", "--all-targets", "--all-features"]),
         "test" => tests(),
-        "offscreen" => unimplemented_gate(
-            "offscreen",
-            "the reader renders nothing until stage 1; wire the offscreen harness then",
-        ),
+        "offscreen" => offscreen(&rest),
         "window" => window(&rest),
         "emulator" => emulator(&rest),
         "ci" => ci(&rest),
@@ -95,7 +92,7 @@ fn python_tests() -> Result<()> {
 
 fn check() -> Result<()> {
     let mut format = Command::new("cargo");
-    format.args(["fmt", "-p", "skullfeed", "-p", "xtask", "--", "--check"]);
+    format.args(["fmt", "--all", "--", "--check"]);
     execute(format)?;
     let mut clippy = Command::new("cargo");
     clippy.args([
@@ -136,16 +133,30 @@ fn tests() -> Result<()> {
     execute(command)
 }
 
-fn unimplemented_gate(gate: &str, reason: &str) -> Result<()> {
-    Err(format!(
-        "{gate} gate is not implemented yet: {reason}. \
-         The plan forbids counting disabled or unavailable checks as passing."
-    )
-    .into())
+fn offscreen(args: &[String]) -> Result<()> {
+    if args.len() != 2 || args[0] != "--output" {
+        return Err("offscreen requires --output NEW_DIR".into());
+    }
+    vulkan_icd()?;
+    let mut command = Command::new("cargo");
+    command
+        .args([
+            "run",
+            "--locked",
+            "-j2",
+            "-p",
+            "skullfeed",
+            "--example",
+            "verify_offscreen",
+            "--",
+        ])
+        .args(args);
+    execute(command)
 }
 
 fn window(args: &[String]) -> Result<()> {
     vulkan_icd()?;
+    cargo(&["build", "--locked", "-p", "skullfeed", "--bin", "skullfeed"])?;
     python("tools/verify_window.py", args)
 }
 
@@ -163,10 +174,10 @@ fn ci(args: &[String]) -> Result<()> {
     python_tests()?;
     check()?;
     tests()?;
-    // Offscreen and window render the un-built reader and fail loudly on purpose.
-    unimplemented_gate("offscreen", "no reader scene exists to render yet")?;
-    let offscreen = output.join("offscreen").to_string_lossy().into_owned();
-    python("tools/verify_offscreen.py", &["--output".into(), offscreen])?;
+    offscreen(&[
+        "--output".into(),
+        output.join("offscreen").to_string_lossy().into_owned(),
+    ])?;
     let windows = output.join("window").to_string_lossy().into_owned();
     window(&["--output".into(), windows])
 }
@@ -221,11 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_gates_fail_loudly_instead_of_skipping() {
-        for gate in ["offscreen", "window", "emulator"] {
-            let error = unimplemented_gate(gate, "reason").unwrap_err().to_string();
-            assert!(error.starts_with(gate));
-            assert!(error.contains("not implemented yet"));
-        }
+    fn offscreen_requires_output_before_running() {
+        assert!(offscreen(&[]).unwrap_err().to_string().contains("--output"));
     }
 }
