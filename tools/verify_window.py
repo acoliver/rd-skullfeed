@@ -144,7 +144,7 @@ def key(xdo: str, display: str, window_id: str, *keysyms: str):
     environment = display_environment(display)
     subprocess.run([xdo, "windowfocus", "--sync", window_id],
                    env=environment, check=True, timeout=10)
-    subprocess.run([xdo, "key", "--clearmodifiers", "--window", window_id, *keysyms],
+    subprocess.run([xdo, "key", "--clearmodifiers", *keysyms],
                    env=environment, check=True, timeout=10)
     time.sleep(FRAME_SETTLE_SECONDS)
 
