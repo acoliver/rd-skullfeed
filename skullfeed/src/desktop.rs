@@ -641,22 +641,87 @@ impl Reader {
         if self.size.contains(&0) {
             return Ok(());
         }
-        let compact = self.size[0] < COMPACT_WIDTH || self.size[0] < self.size[1];
-        let [width, height] = self.layout_size;
-        if compact == (width < COMPACT_WIDTH || width < height) {
-            if compact && self.size != self.layout_size {
-                self.apply_compact_layout()?;
-            }
-            self.layout_size = self.size;
+        if self.size == self.layout_size {
             return Ok(());
         }
-        if compact {
+        let [width, height] = self.size;
+        if width > height && (height < 740 || cfg!(target_os = "android")) {
+            self.apply_landscape_layout()?;
+        } else if width < COMPACT_WIDTH || width < height {
             self.apply_compact_layout()?;
         } else {
             self.restore_desktop_layout()?;
         }
         self.layout_size = self.size;
         Ok(())
+    }
+
+    fn apply_landscape_layout(&mut self) -> Result<(), String> {
+        let viewport = UVec2::from(self.size).as_vec2();
+        for key in ["TAGLINE", "STATUS", "EDITION"] {
+            self.set_widget_active(key, false)?;
+        }
+        let placements = [
+            ("SKULLFEED", 0.025, 0.23, 0.79, 0.10),
+            ("DECK", 0.025, 0.22, 0.64, 0.105),
+            ("LIBRARY", 0.025, 0.22, 0.51, 0.105),
+            ("HISTORY", 0.025, 0.22, 0.38, 0.105),
+            ("UNDO", 0.025, 0.22, 0.15, 0.105),
+            ("DECK_EYEBROW", 0.26, 0.87, 0.82, 0.06),
+            ("DECK_TITLE", 0.26, 0.87, 0.71, 0.15),
+            ("DECK_SUMMARY", 0.26, 0.87, 0.51, 0.24),
+            ("DECK_MORE", 0.26, 0.87, 0.29, 0.19),
+            ("OPEN", 0.26, 0.445, 0.10, 0.12),
+            ("SKIP", 0.455, 0.575, 0.10, 0.12),
+            ("SAVE", 0.585, 0.715, 0.10, 0.12),
+            ("MORE", 0.725, 0.87, 0.10, 0.12),
+            ("READER_EYEBROW", 0.26, 0.87, 0.82, 0.06),
+            ("READER_TITLE", 0.26, 0.87, 0.72, 0.13),
+            ("READER_CONTENT", 0.26, 0.87, 0.47, 0.35),
+            ("READER_PREVIOUS", 0.26, 0.56, 0.225, 0.09),
+            ("READER_NEXT", 0.57, 0.87, 0.225, 0.09),
+            ("READER_BACK", 0.26, 0.38, 0.10, 0.12),
+            ("READER_MORE", 0.39, 0.52, 0.10, 0.12),
+            ("READER_SAVE", 0.53, 0.66, 0.10, 0.12),
+            ("READER_READ", 0.67, 0.87, 0.10, 0.12),
+            ("COLLECTION_TITLE", 0.26, 0.87, 0.80, 0.10),
+            ("COLLECTION_STATUS", 0.26, 0.87, 0.71, 0.065),
+            ("COLLECTION_EMPTY", 0.26, 0.87, 0.45, 0.20),
+        ];
+        for (key, left, right, y, height) in placements {
+            self.set_widget_placement(
+                key,
+                WidgetPlacement::new(left, right, y, viewport.y * height),
+                true,
+            )?;
+        }
+        let hit = self.deck_hit_area.ok_or("missing deck hit area")?;
+        self.set_object_placement(
+            hit,
+            WidgetPlacement::new(0.26, 0.87, 0.52, viewport.y * 0.64),
+        )?;
+        let rows: Vec<_> = self.rows.iter().map(|row| row.object).collect();
+        for (index, object) in (0_u16..).zip(rows) {
+            let row = WidgetPlacement::new(
+                0.26,
+                0.87,
+                0.61 - f32::from(index) * 0.10,
+                viewport.y * 0.09,
+            );
+            self.set_object_placement(object, row)?;
+            self.set_button_geometry(object, viewport.x * (row.right - row.left), row.height)?;
+        }
+        for (key, size) in [
+            ("SKULLFEED", 28.0),
+            ("DECK_TITLE", 26.0),
+            ("DECK_SUMMARY", 19.0),
+            ("DECK_MORE", 15.0),
+            ("READER_TITLE", 24.0),
+            ("READER_CONTENT", 17.0),
+        ] {
+            self.set_text_font_size(key, size * (viewport.x / 960.0).clamp(0.72, 1.4))?;
+        }
+        self.set_panel_layout(true)
     }
 
     fn apply_compact_layout(&mut self) -> Result<(), String> {

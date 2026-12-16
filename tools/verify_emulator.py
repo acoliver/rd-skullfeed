@@ -233,13 +233,13 @@ def clear_app_data(adb, package=PACKAGE_NAME, port=EMULATOR_PORT, run_deadline=N
         raise ValueError(f"could not reset {package} app data: {result.stdout.strip()}")
 
 
-def recognize_screenshot(screenshot, output, name, run_deadline=None):
+def recognize_screenshot(screenshot, output, name, run_deadline=None, *, psm="3"):
     """Record Tesseract's text from a captured Android screen."""
     tesseract = shutil.which("tesseract")
     if not tesseract:
         raise ValueError("tesseract is required for Android startup OCR; gate NOT verified")
     result = subprocess.run(
-        [tesseract, str(screenshot), "stdout", "--psm", "3"],
+        [tesseract, str(screenshot), "stdout", "--psm", psm],
         capture_output=True, text=True, timeout=bounded_timeout(OCR_TIMEOUT, run_deadline),
         check=False, env=dict(os.environ, OMP_THREAD_LIMIT="1"))
     if result.returncode != 0:

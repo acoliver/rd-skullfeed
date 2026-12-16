@@ -4,7 +4,8 @@
 This visual smoke test supplements, and does not replace, the mandatory
 accessibility gate in verify_emulator.py. It uses real screenshots and touch
 input on a dedicated read-only AVD, then reads the app's SQLite database with
-run-as to verify the resulting Open/Back/Skip/Undo state.
+run-as to verify the resulting Open/Back/Skip/Undo state. It also locks that
+AVD through portrait/landscape/portrait and checks visible content and events.
 """
 from __future__ import annotations
 
@@ -28,6 +29,8 @@ RUN_TIMEOUT = verify_emulator.RUN_TIMEOUT
 VISUAL_STATE_TIMEOUT = verify_emulator.UI_TIMEOUT
 VISUAL_POLL_INTERVAL = verify_emulator.UI_POLL_INTERVAL
 ADB_TIMEOUT = verify_emulator.ADB_TIMEOUT
+PORTRAIT_ROTATION = 0
+LANDSCAPE_ROTATION = 1
 BUTTON_ANCHORS = {
     # Compact layout placements after its Android system-bar inset adjustment.
     "OPEN": (0.05, 0.95, 0.30),
@@ -75,6 +78,7 @@ def wait_for_ocr_state(adb, output: Path, name: str, expected: list[str], state:
                        port: int = verify_emulator.EMULATOR_PORT,
                        run_deadline: float | None = None,
                        excluded: list[str] | None = None,
+                       dimensions: tuple[int, int] | None = None,
                        clock=time.monotonic, sleep=time.sleep) -> tuple[Path, str]:
     """Capture and OCR real screens until the requested visible state appears."""
     deadline = clock() + timeout
@@ -87,11 +91,14 @@ def wait_for_ocr_state(adb, output: Path, name: str, expected: list[str], state:
         screenshot = verify_emulator.screencap(
             adb, output, name, port=port, run_deadline=deadline)
         text = verify_emulator.recognize_screenshot(
-            screenshot, output, name, run_deadline=deadline)
+            screenshot, output, name, run_deadline=deadline,
+            psm="6" if dimensions and dimensions[0] > dimensions[1] else "3")
         try:
             # Tesseract often joins the card number and OF as e.g. 10F.
             text = re.sub(r"(CARD +[1-6]) *0F\b", r"\1 OF", text, flags=re.I)
             verify_emulator.assert_ocr_contains(text, expected, state)
+            if dimensions and screenshot_dimensions(screenshot) != dimensions:
+                raise ValueError(f"{state} dimensions not yet {dimensions}")
             if excluded:
                 normalized = verify_emulator.normalized_text(text)
                 visible = [item for item in excluded
@@ -156,6 +163,52 @@ def drive_visual_interactions(adb, output: Path,
         port=port, run_deadline=run_deadline, clock=clock, sleep=sleep)
 
 
+def drive_app_rotation(adb, output: Path, package: str, baseline: Path,
+                       port: int = verify_emulator.EMULATOR_PORT,
+                       run_deadline: float | None = None, *,
+                       timeout: float = VISUAL_STATE_TIMEOUT,
+                       clock=time.monotonic, sleep=time.sleep) -> None:
+    """Accept portrait-to-landscape-to-portrait while preserving app state."""
+    set_display_rotation(adb, PORTRAIT_ROTATION, port=port, run_deadline=run_deadline)
+    portrait_before, _ = wait_for_ocr_state(
+        adb, output, "visual_rotation_portrait_before", DECK_OCR_EXPECTED,
+        "Deck in portrait before rotation", timeout=timeout, port=port,
+        run_deadline=run_deadline, clock=clock, sleep=sleep)
+    portrait_dimensions = screenshot_dimensions(portrait_before)
+    if portrait_dimensions[0] >= portrait_dimensions[1]:
+        raise ValueError(
+            f"expected portrait dimensions before rotation, got {portrait_dimensions}")
+
+    set_display_rotation(adb, LANDSCAPE_ROTATION, port=port, run_deadline=run_deadline)
+    landscape, _ = wait_for_ocr_state(
+        adb, output, "visual_rotation_landscape", DECK_OCR_EXPECTED,
+        "Deck in landscape", dimensions=portrait_dimensions[::-1], timeout=timeout, port=port,
+        run_deadline=run_deadline, clock=clock, sleep=sleep)
+    landscape_dimensions = screenshot_dimensions(landscape)
+    expected_landscape = (portrait_dimensions[1], portrait_dimensions[0])
+    if landscape_dimensions != expected_landscape:
+        raise ValueError(
+            f"expected landscape dimensions {expected_landscape} after rotation, "
+            f"got {landscape_dimensions}")
+
+    set_display_rotation(adb, PORTRAIT_ROTATION, port=port, run_deadline=run_deadline)
+    portrait_after, _ = wait_for_ocr_state(
+        adb, output, "visual_rotation_portrait_after", DECK_OCR_EXPECTED,
+        "Deck after returning to portrait", dimensions=portrait_dimensions, timeout=timeout, port=port,
+        run_deadline=run_deadline, clock=clock, sleep=sleep)
+    returned_dimensions = screenshot_dimensions(portrait_after)
+    if returned_dimensions != portrait_dimensions:
+        raise ValueError(
+            f"expected portrait dimensions to return to {portrait_dimensions}, "
+            f"got {returned_dimensions}")
+
+    database = capture_database(
+        adb, output, package, port=port, run_deadline=run_deadline,
+        name="reader_after_rotation.sqlite3")
+    assert_database_state(database)
+    assert_database_unchanged(baseline, database)
+
+
 def capture_database(adb, output: Path, package: str = PACKAGE_NAME,
                      port: int = verify_emulator.EMULATOR_PORT,
                      run_deadline: float | None = None, *,
@@ -183,6 +236,21 @@ def send_home(adb, port: int = verify_emulator.EMULATOR_PORT,
     """Send Android Home to the selected disposable emulator."""
     verify_emulator.subprocess.run(
         verify_emulator.adb_command(adb, "shell", "input", "keyevent", "3", port=port),
+        capture_output=True,
+        timeout=verify_emulator.bounded_timeout(ADB_TIMEOUT, run_deadline),
+        check=True)
+
+
+def set_display_rotation(adb, rotation: int,
+                         port: int = verify_emulator.EMULATOR_PORT,
+                         run_deadline: float | None = None) -> None:
+    """Lock rotation on the explicitly selected harness-owned emulator."""
+    if rotation not in (PORTRAIT_ROTATION, LANDSCAPE_ROTATION):
+        raise ValueError(f"unsupported Android user rotation {rotation!r}")
+    verify_emulator.subprocess.run(
+        verify_emulator.adb_command(
+            adb, "shell", "cmd", "window", "user-rotation", "lock", str(rotation),
+            port=port),
         capture_output=True,
         timeout=verify_emulator.bounded_timeout(ADB_TIMEOUT, run_deadline),
         check=True)
@@ -400,6 +468,8 @@ def run(args) -> None:
         database = capture_database(adb, output, package, port=port,
                                     run_deadline=run_deadline)
         assert_database_state(database)
+        drive_app_rotation(
+            adb, output, package, database, port=port, run_deadline=run_deadline)
         drive_app_lifecycle(
             adb, output, package, component, database, port=port,
             run_deadline=run_deadline)

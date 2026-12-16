@@ -164,6 +164,147 @@ class InteractionTests(unittest.TestCase):
                         timeout=0, clock=lambda: 1.0)
 
 
+class RotationTests(unittest.TestCase):
+    def test_user_rotation_is_pinned_to_the_selected_emulator(self):
+        result = SimpleNamespace(returncode=0)
+        with patch.object(visual.verify_emulator.subprocess, "run", return_value=result) as run:
+            visual.set_display_rotation("/fake/adb", 1, port=5560)
+        self.assertEqual(run.call_args.args[0], [
+            "/fake/adb", "-s", "emulator-5560", "shell", "cmd", "window",
+            "user-rotation", "lock", "1",
+        ])
+        self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_portrait_landscape_portrait_checks_content_dimensions_and_database(self):
+        expected_content = (
+            "SKULLFEED CARD 1 OF 6 6 IN DECK Cadillac Desert OPEN SUMMARY UNDO")
+        dimensions = {
+            "visual_rotation_portrait_before": (540, 960),
+            "visual_rotation_landscape": (960, 540),
+            "visual_rotation_portrait_after": (540, 960),
+        }
+        captured = []
+        recognized = []
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            baseline = output / "reader.sqlite3"
+            make_database(baseline)
+
+            def capture(adb, destination, name, **kwargs):
+                captured.append(name)
+                frame = destination / f"{name}.png"
+                make_screen(frame, *dimensions[name])
+                return frame
+
+            def recognize(screenshot, destination, name, **kwargs):
+                recognized.append(name)
+                return expected_content
+
+            def snapshot(adb, destination, package, *, name, **kwargs):
+                database = destination / name
+                make_database(database)
+                return database
+
+            with patch.object(visual, "set_display_rotation") as rotate, \
+                    patch.object(visual.verify_emulator, "screencap", side_effect=capture), \
+                    patch.object(visual.verify_emulator, "recognize_screenshot",
+                                 side_effect=recognize), \
+                    patch.object(visual, "capture_database", side_effect=snapshot):
+                visual.drive_app_rotation(
+                    "/fake/adb", output, visual.PACKAGE_NAME, baseline, port=5560)
+
+        self.assertEqual(captured, list(dimensions))
+        self.assertEqual(recognized, list(dimensions))
+        self.assertEqual([call.args[1] for call in rotate.call_args_list], [0, 1, 0])
+        self.assertTrue(all(call.args[0] == "/fake/adb" for call in rotate.call_args_list))
+        self.assertTrue(all(call.kwargs["port"] == 5560 for call in rotate.call_args_list))
+
+    def test_blank_landscape_frame_fails_rotation_acceptance(self):
+        expected_content = "SKULLFEED CARD 1 OF 6 6 IN DECK Cadillac Desert OPEN SUMMARY UNDO"
+        now = [0.0]
+
+        def clock():
+            now[0] += 100
+            return now[0]
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            baseline = output / "reader.sqlite3"
+            make_database(baseline)
+
+            def capture(adb, destination, name, **kwargs):
+                frame = destination / f"{name}.png"
+                make_screen(frame, 540, 960)
+                return frame
+
+            with patch.object(visual, "set_display_rotation") as rotate, \
+                    patch.object(visual.verify_emulator, "screencap", side_effect=capture), \
+                    patch.object(visual.verify_emulator, "recognize_screenshot",
+                                 side_effect=[expected_content, ""]):
+                with self.assertRaisesRegex(ValueError, "Deck in landscape"):
+                    visual.drive_app_rotation(
+                        "/fake/adb", output, visual.PACKAGE_NAME, baseline,
+                        port=5560, clock=clock, sleep=lambda _seconds: None)
+
+        self.assertEqual([call.args[1] for call in rotate.call_args_list], [0, 1])
+
+    def test_rotation_rejects_frames_that_do_not_reverse_dimensions(self):
+        expected_content = "SKULLFEED CARD 1 OF 6 6 IN DECK Cadillac Desert OPEN SUMMARY UNDO"
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            baseline = output / "reader.sqlite3"
+            make_database(baseline)
+
+            def capture(adb, destination, name, **kwargs):
+                frame = destination / f"{name}.png"
+                make_screen(frame, 540, 960)
+                return frame
+
+            with patch.object(visual, "set_display_rotation"), \
+                    patch.object(visual.verify_emulator, "screencap", side_effect=capture), \
+                    patch.object(visual.verify_emulator, "recognize_screenshot",
+                                 return_value=expected_content):
+                with self.assertRaisesRegex(ValueError, "landscape dimensions"):
+                    visual.drive_app_rotation(
+                        "/fake/adb", output, visual.PACKAGE_NAME, baseline,
+                        port=5560, timeout=0)
+
+    def test_rotation_rejects_any_extra_persisted_event(self):
+        expected_content = "SKULLFEED CARD 1 OF 6 6 IN DECK Cadillac Desert OPEN SUMMARY UNDO"
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            baseline = output / "reader.sqlite3"
+            make_database(baseline)
+
+            def capture(adb, destination, name, **kwargs):
+                frame = destination / f"{name}.png"
+                make_screen(frame, *(960, 540) if "landscape" in name else (540, 960))
+                return frame
+
+            def snapshot(adb, destination, package, *, name, **kwargs):
+                database = destination / name
+                make_database(database, [
+                    (1, OPEN_ID, FIRST_ID, "action", "open", None),
+                    (2, SKIP_ID, FIRST_ID, "action", "skip", None),
+                    (3, "event-undo", FIRST_ID, "undo", None, SKIP_ID),
+                    (4, "unexpected", FIRST_ID, "action", "save", None),
+                ])
+                return database
+
+            with patch.object(visual, "set_display_rotation"), \
+                    patch.object(visual.verify_emulator, "screencap", side_effect=capture), \
+                    patch.object(visual.verify_emulator, "recognize_screenshot",
+                                 return_value=expected_content), \
+                    patch.object(visual, "capture_database", side_effect=snapshot):
+                with self.assertRaisesRegex(ValueError, "unexpected persisted events"):
+                    visual.drive_app_rotation(
+                        "/fake/adb", output, visual.PACKAGE_NAME, baseline,
+                        port=5560, timeout=0)
+
+
 class DatabaseTests(unittest.TestCase):
     def test_run_as_snapshot_is_pinned_to_the_selected_emulator_and_saved(self):
         payload = b"SQLite database bytes"
@@ -373,6 +514,7 @@ class RunTests(unittest.TestCase):
                              side_effect=lambda *args, **kwargs:
                              order.append("snapshot") or self.root / "reader.sqlite3"), \
                 patch.object(visual, "assert_database_state", side_effect=record("sqlite")), \
+                patch.object(visual, "drive_app_rotation", side_effect=record("rotation")), \
                 patch.object(visual.verify_emulator, "dump_logcat"), \
                 patch.object(visual.verify_emulator, "kill_emulator",
                              side_effect=record("kill")) as kill:
@@ -382,7 +524,7 @@ class RunTests(unittest.TestCase):
 
         self.assertEqual(order, [
             "boot", "boot-wait", "size", "install", "clear", "launch",
-            "visual", "snapshot", "sqlite", "lifecycle", "kill",
+            "visual", "snapshot", "sqlite", "rotation", "lifecycle", "kill",
         ])
         self.assertEqual(boot.call_args.args, ("/fake/adb",))
         self.assertEqual(boot.call_args.kwargs["port"], 5560)
