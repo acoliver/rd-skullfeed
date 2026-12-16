@@ -377,6 +377,17 @@ impl Store {
         jobs::dispatch(&mut self.connection, owner, now, lease_millis)
     }
 
+    /// Claims only the named eligible job, leaving every other queue entry untouched.
+    pub fn dispatch_research_job_by_id(
+        &mut self,
+        job_id: &str,
+        owner: &str,
+        now: i64,
+        lease_millis: i64,
+    ) -> Result<Option<ResearchJob>, StoreError> {
+        jobs::dispatch_by_id(&mut self.connection, job_id, owner, now, lease_millis)
+    }
+
     /// Persists a checkpoint only while the caller owns the current live attempt.
     pub fn checkpoint_research_job(
         &mut self,
@@ -587,6 +598,18 @@ impl Store {
                 }
             })
             .collect())
+    }
+
+    /// Returns the current content revision for one occurrence.
+    pub fn entry_revision(&self, id: &str) -> Result<i64, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT revision FROM entries WHERE entry_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("entry {id}")))
     }
 
     pub fn apply(&mut self, id: &str, action: Action) -> Result<(), StoreError> {

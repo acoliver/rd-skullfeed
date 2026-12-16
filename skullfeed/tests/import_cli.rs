@@ -1,3 +1,4 @@
+use reader_core::{ResearchJobStatus, Store};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,39 @@ const ALPHA: &str = "# Inbox Edition 1\n\n## 1. Alpha\n\nAlpha summary.\n\nAlpha
 const ZETA: &str = "# Inbox Edition 2\n\n## 1. Zeta\n\nZeta summary.\n\nZeta details.\n";
 const IGNORED: &str =
     "# Inbox Edition 3\n\n## 1. Ignored\n\nIgnored summary.\n\nIgnored details.\n";
+const RESEARCH_EDITION: &str = "# CLI Edition 1\n\n## 1. Café study\n\nThe café preserves useful evidence. 東京の研究資料です。\n\n### Notes\n\nCafé field notes describe the collection.\n\n## 2. Later café study\n\nA later café contains different evidence.\n";
+
+fn prepare_research_data(data_directory: &Path, unrelated_job: bool) -> String {
+    fs::create_dir_all(data_directory).expect("create data directory");
+    let mut store = Store::open(&data_directory.join("reader.sqlite3")).expect("open store");
+    store
+        .import(RESEARCH_EDITION.as_bytes())
+        .expect("import research edition");
+    let entry = store.entries().expect("read entries").remove(0);
+    if unrelated_job {
+        store
+            .enqueue_research_job("unrelated-job", "unrelated task", &entry.id, 1, 3)
+            .expect("enqueue unrelated job");
+    }
+    entry.id
+}
+
+fn run_research(data_directory: &Path, query: &str) -> Output {
+    run_cli(
+        data_directory,
+        &[OsStr::new("--research"), OsStr::new(query)],
+    )
+}
+
+fn json_string_field(json: &str, field: &str) -> String {
+    let prefix = format!("\"{field}\":\"");
+    let value = json.split_once(&prefix).expect("JSON field exists").1;
+    value
+        .split_once('"')
+        .expect("JSON string field closes")
+        .0
+        .to_owned()
+}
 
 struct TestDirectory(PathBuf);
 
@@ -237,7 +271,9 @@ fn help_is_handled_without_starting_the_desktop() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(String::from_utf8_lossy(&result.stdout).contains("--inbox DIR"));
+    let help = String::from_utf8_lossy(&result.stdout);
+    assert!(help.contains("--inbox DIR"));
+    assert!(help.contains("--research QUERY"));
 }
 
 #[test]
@@ -289,4 +325,141 @@ fn storage_directory_uses_the_desktop_environment_precedence() {
     assert!(home_directory
         .join(".local/share/skullfeed/reader.sqlite3")
         .is_file());
+}
+
+#[test]
+fn research_completes_first_local_occurrence_and_replays_after_process_restart() {
+    let temporary = TestDirectory::new();
+    let data_directory = temporary.path().join("data");
+    let first_entry_id = prepare_research_data(&data_directory, true);
+
+    let first = run_research(&data_directory, "café");
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json = String::from_utf8(first.stdout.clone()).expect("research output is UTF-8");
+    assert!(first_json.starts_with("{\"job_id\":"), "{first_json}");
+    assert!(
+        first_json.contains("\"title\":\"Café study\""),
+        "{first_json}"
+    );
+    assert!(!first_json.contains("Later café study"), "{first_json}");
+
+    let job_id = json_string_field(&first_json, "job_id");
+    let staged_path = data_directory
+        .join("research-results")
+        .join(format!("{job_id}.json"));
+    assert_eq!(
+        fs::read(&staged_path).expect("read staged result"),
+        first.stdout
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(data_directory.join("research-results"))
+                .expect("read results directory permissions")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&staged_path)
+                .expect("read staged file permissions")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let store_path = data_directory.join("reader.sqlite3");
+    let store = Store::open(&store_path).expect("reopen store after first CLI process");
+    assert_eq!(
+        store
+            .research_job(&job_id)
+            .expect("read completed job")
+            .status,
+        ResearchJobStatus::Completed
+    );
+    assert_eq!(
+        store
+            .research_job("unrelated-job")
+            .expect("read unrelated job")
+            .status,
+        ResearchJobStatus::Queued
+    );
+    drop(store);
+
+    let repeated = run_research(&data_directory, "café");
+    assert!(
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    assert_eq!(repeated.stdout, first.stdout);
+    let store = Store::open(&store_path).expect("reopen store after repeated CLI process");
+    assert_eq!(
+        store.research_job(&job_id).unwrap().status,
+        ResearchJobStatus::Completed
+    );
+    assert_eq!(store.research_job(&job_id).unwrap().attempt, 1);
+    assert_eq!(
+        store.research_job("unrelated-job").unwrap().status,
+        ResearchJobStatus::Queued
+    );
+    assert_eq!(
+        fs::read_dir(data_directory.join("research-results"))
+            .expect("list staged results")
+            .count(),
+        1
+    );
+    assert_eq!(
+        first_entry_id,
+        store.research_job(&job_id).unwrap().content_id
+    );
+}
+
+#[test]
+fn research_reports_no_evidence_without_enqueuing_or_claiming_jobs() {
+    let temporary = TestDirectory::new();
+    let data_directory = temporary.path().join("data");
+    prepare_research_data(&data_directory, true);
+
+    let result = run_research(&data_directory, "evidence not present");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(result.stdout).expect("no-evidence output is UTF-8"),
+        "{\"status\":\"no_evidence\",\"query\":\"evidence not present\",\"evidence\":[]}\n"
+    );
+    let store = Store::open(&data_directory.join("reader.sqlite3")).expect("reopen store");
+    assert_eq!(
+        store.research_job("unrelated-job").unwrap().status,
+        ResearchJobStatus::Queued
+    );
+    assert!(!data_directory.join("research-results").exists());
+}
+
+#[test]
+fn research_preserves_unicode_query_and_attributed_evidence_in_json() {
+    let temporary = TestDirectory::new();
+    let data_directory = temporary.path().join("data");
+    prepare_research_data(&data_directory, false);
+
+    let result = run_research(&data_directory, "東京");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let json = String::from_utf8(result.stdout).expect("research output is UTF-8");
+    assert!(json.contains("\"question\":\"東京\""), "{json}");
+    assert!(json.contains("東京の研究資料です。"), "{json}");
+    assert!(json.contains("\"kind\":\"local_entry\""), "{json}");
 }
