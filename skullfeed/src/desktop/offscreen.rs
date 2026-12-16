@@ -137,11 +137,7 @@ impl AcceptanceDriver {
 
     fn show_reader_page(&mut self) -> Result<(), String> {
         self.reader
-            .set_page(Page::Reader)
-            .map_err(|error| error.to_string())?;
-        self.reader.origin_page = Page::Deck;
-        self.reader.entry_id = Some(self.entry_id.clone());
-        self.reader.refresh()
+            .open_entry(self.entry_id.clone(), Page::Deck, false)
     }
 }
 

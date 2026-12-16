@@ -1,7 +1,10 @@
 #[cfg(not(target_os = "android"))]
 pub(crate) mod offscreen;
 
-use crate::data::{Action, Entry, Store};
+mod reading;
+use crate::data::{
+    Action, Document, DocumentPart, Entry, ReadingPosition, ReadingPositionLookup, Store,
+};
 use std::{collections::HashMap, error::Error, path::Path, sync::Arc};
 use worldrunner::glam::{UVec2, Vec2};
 use worldrunner::{
@@ -50,6 +53,8 @@ enum Command {
     Navigate(Page),
     OpenCurrent,
     OpenMore,
+    PreviousPage,
+    NextPage,
     SkipCurrent,
     SaveCurrent,
     Undo,
@@ -101,8 +106,13 @@ struct Reader {
     origin_page: Page,
     entry_id: Option<String>,
     show_more: bool,
+    document: Option<Document>,
+    reading_pages: Vec<reading::ReadingPage>,
+    reading_page: usize,
+    reading_position: Option<ReadingPosition>,
+    reading_layout_key: Option<(u32, u32, u32)>,
+    reading_unsupported: bool,
     size: [u32; 2],
-    compact_layout: bool,
     panel_rect: ComponentHandle,
     panel_renderer: ComponentHandle,
     deck_hit_area: Option<ObjectHandle>,
@@ -149,8 +159,13 @@ impl Reader {
             origin_page: Page::Deck,
             entry_id: None,
             show_more: false,
+            document: None,
+            reading_pages: Vec::new(),
+            reading_page: 0,
+            reading_position: None,
+            reading_layout_key: None,
+            reading_unsupported: false,
             size: WINDOW_SIZE,
-            compact_layout: false,
             panel_rect,
             panel_renderer,
             deck_hit_area: None,
@@ -440,6 +455,22 @@ impl Reader {
         )?;
         self.add_button(
             group,
+            "READER_PREVIOUS",
+            "[ PREVIOUS PAGE ]",
+            Command::PreviousPage,
+            sans,
+            WidgetPlacement::new(0.33, 0.61, 0.30, 48.0),
+        )?;
+        self.add_button(
+            group,
+            "READER_NEXT",
+            "[ NEXT PAGE ]",
+            Command::NextPage,
+            sans,
+            WidgetPlacement::new(0.64, 0.92, 0.30, 48.0),
+        )?;
+        self.add_button(
+            group,
             "READER_BACK",
             "[ BACK ]",
             Command::Back,
@@ -583,6 +614,12 @@ impl Reader {
         if page != Page::Reader {
             self.entry_id = None;
             self.show_more = false;
+            self.document = None;
+            self.reading_pages.clear();
+            self.reading_page = 0;
+            self.reading_position = None;
+            self.reading_layout_key = None;
+            self.reading_unsupported = false;
         }
         self.world.set_active(self.groups[0], page == Page::Deck)?;
         self.world.set_active(
@@ -605,7 +642,8 @@ impl Reader {
             return Ok(());
         }
         let compact = self.size[0] < COMPACT_WIDTH || self.size[0] < self.size[1];
-        if compact == self.compact_layout {
+        let [width, height] = self.layout_size;
+        if compact == (width < COMPACT_WIDTH || width < height) {
             if compact && self.size != self.layout_size {
                 self.apply_compact_layout()?;
             }
@@ -617,7 +655,6 @@ impl Reader {
         } else {
             self.restore_desktop_layout()?;
         }
-        self.compact_layout = compact;
         self.layout_size = self.size;
         Ok(())
     }
@@ -663,8 +700,13 @@ impl Reader {
             ("READER_TITLE", WidgetPlacement::new(0.05, 0.95, 0.76, 82.0)),
             (
                 "READER_CONTENT",
-                WidgetPlacement::new(0.06, 0.94, 0.52, 300.0),
+                WidgetPlacement::new(0.06, 0.94, 0.55, 250.0),
             ),
+            (
+                "READER_PREVIOUS",
+                WidgetPlacement::new(0.05, 0.49, 0.35, 44.0),
+            ),
+            ("READER_NEXT", WidgetPlacement::new(0.51, 0.95, 0.35, 44.0)),
             ("READER_BACK", WidgetPlacement::new(0.05, 0.95, 0.27, 44.0)),
             ("READER_MORE", WidgetPlacement::new(0.05, 0.95, 0.205, 44.0)),
             ("READER_SAVE", WidgetPlacement::new(0.05, 0.95, 0.14, 44.0)),
@@ -923,7 +965,8 @@ impl Reader {
             self.set_label("DECK_TITLE", &title)?;
             let summary = display_imported_text(&self.fonts, self.serif_font, &entry.summary)?;
             self.set_label("DECK_SUMMARY", &summary)?;
-            let heading = plain_heading(entry.more.lines().next().unwrap_or("A deeper section"));
+            let heading =
+                reading::plain_heading(entry.more.lines().next().unwrap_or("A deeper section"));
             let heading = display_imported_text(&self.fonts, self.sans_font, heading)?;
             if heading == UNSUPPORTED_IMPORTED_CONTENT {
                 self.set_label("DECK_MORE", &heading)?;
@@ -962,13 +1005,7 @@ impl Reader {
                     "SUMMARY  /  READER"
                 },
             )?;
-            let content = if self.show_more {
-                &entry.more
-            } else {
-                &entry.summary
-            };
-            let content = plain_markdown_headings(content);
-            let content = display_imported_text(&self.fonts, self.serif_font, &content)?;
+            let content = self.reader_page_content(&entry)?;
             self.set_label("READER_CONTENT", &content)?;
             self.set_button_label(
                 "READER_SAVE",
@@ -996,8 +1033,112 @@ impl Reader {
                 "READER_CONTENT",
                 "Open a card from Deck, Library or History.",
             )?;
+            self.set_widget_active("READER_PREVIOUS", false)?;
+            self.set_widget_active("READER_NEXT", false)?;
         }
         Ok(())
+    }
+
+    fn reader_page_content(&mut self, entry: &Entry) -> Result<String, String> {
+        let document = self
+            .document
+            .as_ref()
+            .ok_or_else(|| "reader document is missing".to_owned())?;
+        let part = if self.show_more {
+            DocumentPart::More
+        } else {
+            DocumentPart::Summary
+        };
+        let content_object = self
+            .widget_objects
+            .get("READER_CONTENT")
+            .copied()
+            .ok_or_else(|| "reader content widget is missing".to_owned())?;
+        let rect = self
+            .layout()?
+            .rect(content_object)
+            .ok_or_else(|| "reader content has no resolved rectangle".to_owned())?
+            .size;
+        let handle = self.labels["READER_CONTENT"];
+        let component = self
+            .world
+            .component(handle)
+            .map_err(|error| error.to_string())?;
+        let ComponentDesc::Text(run) = &component.desc else {
+            return Err("reader content lost its text component".into());
+        };
+        let layout_key = (rect.x.to_bits(), rect.y.to_bits(), run.font_size.to_bits());
+        let rebuild = self.reading_layout_key != Some(layout_key)
+            || (self.reading_pages.is_empty() && !self.reading_unsupported);
+        if rebuild {
+            let source = match part {
+                DocumentPart::Summary => &entry.summary,
+                DocumentPart::More => &entry.more,
+            };
+            let rendered = reading::plain_markdown_headings(source);
+            let rendered = display_imported_text(&self.fonts, self.serif_font, &rendered)?;
+            if rendered == UNSUPPORTED_IMPORTED_CONTENT {
+                self.reading_pages.clear();
+                self.reading_layout_key = Some(layout_key);
+                self.reading_unsupported = true;
+                self.set_widget_active("READER_PREVIOUS", false)?;
+                self.set_widget_active("READER_NEXT", false)?;
+                return Ok(rendered);
+            }
+
+            self.reading_pages = reading::pages_for(
+                document,
+                part,
+                &self.fonts,
+                self.serif_font,
+                run.font_size,
+                rect,
+            )?;
+            self.reading_layout_key = Some(layout_key);
+            self.reading_unsupported = false;
+            let restored_page = self
+                .reading_position
+                .as_ref()
+                .and_then(|position| reading::mapped_location(document, position).ok())
+                .and_then(|(saved_part, offset)| {
+                    reading::page_for_location(&self.reading_pages, saved_part, offset)
+                });
+            self.reading_page = restored_page.unwrap_or(0);
+            self.reading_position =
+                reading::position_for_page(&self.reading_pages, self.reading_page).cloned();
+        }
+        if self.reading_unsupported {
+            self.set_widget_active("READER_PREVIOUS", false)?;
+            self.set_widget_active("READER_NEXT", false)?;
+            return Ok(UNSUPPORTED_IMPORTED_CONTENT.to_owned());
+        }
+
+        let page_count = self.reading_pages.len();
+        let page_index = self.reading_page.min(page_count.saturating_sub(1));
+        self.reading_page = page_index;
+        let visible = page_count > 1;
+        self.set_widget_active("READER_PREVIOUS", visible)?;
+        self.set_widget_active("READER_NEXT", visible)?;
+        let previous = self.button_object("READER_PREVIOUS")?;
+        let next = self.button_object("READER_NEXT")?;
+        self.router.semantics.insert(
+            previous,
+            UiSemantics::label(format!(
+                "Previous page, page {} of {page_count}",
+                page_index + 1
+            )),
+        );
+        self.router.semantics.insert(
+            next,
+            UiSemantics::label(format!(
+                "Next page, page {} of {page_count}",
+                page_index + 1
+            )),
+        );
+        Ok(self
+            .reading_pages
+            .get(page_index)
+            .map_or_else(String::new, |page| page.content.clone()))
     }
 
     fn refresh_collection(&mut self, entries: &[Entry]) -> Result<(), String> {
@@ -1109,7 +1250,38 @@ impl Reader {
             .ok_or_else(|| format!("missing button object for {key}"))
     }
 
+    fn open_more(&mut self) -> Result<(), String> {
+        let id = if let Some(id) = &self.entry_id {
+            Some(id.clone())
+        } else {
+            self.store
+                .entries()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|entry| entry.queued)
+                .map(|entry| entry.id)
+        };
+        if let Some(id) = id {
+            if self.page == Page::Reader {
+                self.persist_current_position()?;
+            }
+            self.store
+                .apply(&id, Action::More)
+                .map_err(|error| error.to_string())?;
+            let origin = if self.page == Page::Reader {
+                self.origin_page
+            } else {
+                Page::Deck
+            };
+            self.open_entry(id, origin, true)?;
+        }
+        Ok(())
+    }
+
     fn open_entry(&mut self, id: String, origin: Page, more: bool) -> Result<(), String> {
+        if self.page == Page::Reader {
+            self.persist_current_position()?;
+        }
         let entry = self
             .store
             .entries()
@@ -1120,12 +1292,91 @@ impl Reader {
         self.store
             .apply(&id, Action::Open)
             .map_err(|error| error.to_string())?;
-        let _ = entry;
+        let revision = self
+            .store
+            .events()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .rev()
+            .find(|event| event.entry_id == id)
+            .map(|event| event.revision)
+            .ok_or_else(|| format!("entry {id} has no revision event"))?;
+        let document = Document::parse(
+            id.clone(),
+            revision,
+            entry.summary.clone(),
+            entry.more.clone(),
+        );
+        let stored_position = self
+            .store
+            .reading_position(&id, revision)
+            .map_err(|error| error.to_string())?
+            .map(|lookup| match lookup {
+                ReadingPositionLookup::Current(position)
+                | ReadingPositionLookup::RevisionChanged {
+                    stored: position, ..
+                } => position,
+            });
+        let restore_location = stored_position
+            .as_ref()
+            .and_then(|position| reading::mapped_location(&document, position).ok());
+        let restore_location = if more
+            && !restore_location
+                .as_ref()
+                .is_some_and(|(part, _)| *part == DocumentPart::More)
+        {
+            None
+        } else {
+            restore_location
+        };
+        let show_more = restore_location
+            .as_ref()
+            .map_or(more, |(part, _)| *part == DocumentPart::More);
+
         self.origin_page = origin;
         self.entry_id = Some(id);
-        self.show_more = more;
+        self.show_more = show_more;
+        self.document = Some(document);
+        self.reading_pages.clear();
+        self.reading_page = 0;
+        self.reading_position = if restore_location.is_some() {
+            stored_position
+        } else {
+            None
+        };
+        self.reading_layout_key = None;
+        self.reading_unsupported = false;
         self.set_page(Page::Reader)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.refresh()?;
+        self.persist_current_position()
+    }
+
+    fn persist_current_position(&mut self) -> Result<(), String> {
+        if let Some(position) = &self.reading_position {
+            self.store
+                .save_reading_position(position)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn navigate_reader_page(&mut self, next: bool) -> Result<(), String> {
+        let page_count = self.reading_pages.len();
+        if page_count < 2 {
+            return Ok(());
+        }
+        let page = if next {
+            self.reading_page.saturating_add(1).min(page_count - 1)
+        } else {
+            self.reading_page.saturating_sub(1)
+        };
+        if page != self.reading_page {
+            self.reading_page = page;
+            self.reading_position = reading::position_for_page(&self.reading_pages, page).cloned();
+            self.persist_current_position()?;
+        }
+        Ok(())
     }
 
     fn execute(
@@ -1134,7 +1385,12 @@ impl Reader {
         host: &mut RetainedEventHost<'_>,
     ) -> Result<(), String> {
         match command {
-            Command::Navigate(page) => self.set_page(page).map_err(|error| error.to_string())?,
+            Command::Navigate(page) => {
+                if self.page == Page::Reader && page != Page::Reader {
+                    self.persist_current_position()?;
+                }
+                self.set_page(page).map_err(|error| error.to_string())?;
+            }
             Command::OpenCurrent => {
                 if let Some(entry) = self
                     .store
@@ -1146,36 +1402,23 @@ impl Reader {
                     self.open_entry(entry.id, Page::Deck, false)?;
                 }
             }
-            Command::OpenMore => {
-                let id = self.entry_id.clone().or_else(|| {
-                    self.store
-                        .entries()
-                        .ok()?
-                        .into_iter()
-                        .find(|entry| entry.queued)
-                        .map(|entry| entry.id)
-                });
-                if let Some(id) = id {
-                    self.store
-                        .apply(&id, Action::More)
-                        .map_err(|error| error.to_string())?;
-                    let origin = if self.page == Page::Reader {
-                        self.origin_page
-                    } else {
-                        Page::Deck
-                    };
-                    self.open_entry(id, origin, true)?;
-                }
-            }
+            Command::OpenMore => self.open_more()?,
+            Command::PreviousPage => self.navigate_reader_page(false)?,
+            Command::NextPage => self.navigate_reader_page(true)?,
             Command::SkipCurrent => self.apply_current(Action::Skip)?,
             Command::SaveCurrent => self.apply_current(Action::Save)?,
-            Command::Undo => match self.store.undo() {
-                Ok(()) => self
-                    .set_page(Page::Deck)
-                    .map_err(|error| error.to_string())?,
-                Err(crate::data::StoreError::NothingToUndo) => {}
-                Err(error) => return Err(error.to_string()),
-            },
+            Command::Undo => {
+                if self.page == Page::Reader {
+                    self.persist_current_position()?;
+                }
+                match self.store.undo() {
+                    Ok(()) => self
+                        .set_page(Page::Deck)
+                        .map_err(|error| error.to_string())?,
+                    Err(crate::data::StoreError::NothingToUndo) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
             Command::OpenEntry(id) if !id.is_empty() => {
                 let origin = self.page;
                 self.open_entry(id, origin, false)?;
@@ -1205,9 +1448,11 @@ impl Reader {
                         .map_err(|error| error.to_string())?;
                 }
             }
-            Command::Back => self
-                .set_page(self.origin_page)
-                .map_err(|error| error.to_string())?,
+            Command::Back => {
+                self.persist_current_position()?;
+                self.set_page(self.origin_page)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         self.refresh()?;
         let _ = host;
@@ -1277,8 +1522,16 @@ impl Reader {
         if let Some(command) = shortcut {
             return self.execute(command, host);
         }
+        if self.page == Page::Reader {
+            match key {
+                "pagedown" => return self.execute(Command::NextPage, host),
+                "pageup" => return self.execute(Command::PreviousPage, host),
+                _ => {}
+            }
+        }
         if key == "escape" {
             if self.page == Page::Reader {
+                self.persist_current_position()?;
                 self.set_page(self.origin_page)
                     .map_err(|error| error.to_string())?;
                 self.refresh()?;
@@ -1713,37 +1966,6 @@ fn add_button_widget(
     Ok(object)
 }
 
-fn plain_heading(line: &str) -> &str {
-    let heading = line.trim_start();
-    let marker_count = heading
-        .chars()
-        .take_while(|character| *character == '#')
-        .count();
-    if (1..=6).contains(&marker_count)
-        && heading
-            .as_bytes()
-            .get(marker_count)
-            .is_some_and(u8::is_ascii_whitespace)
-    {
-        heading[marker_count..].trim_start()
-    } else {
-        line
-    }
-}
-
-fn plain_markdown_headings(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if let Some(content) = line.strip_suffix('\n') {
-            plain.push_str(plain_heading(content));
-            plain.push('\n');
-        } else {
-            plain.push_str(plain_heading(line));
-        }
-    }
-    plain
-}
-
 fn display_imported_text(fonts: &FontBook, font: FontId, text: &str) -> Result<String, String> {
     let mut run = TextRun::new(font);
     run.rich_text = false;
@@ -1848,9 +2070,10 @@ fn store_at(directory: &Path) -> Result<Store, Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    use super::reading::plain_heading;
     use super::{
-        display_imported_text, plain_heading, swipe_command, swipe_threshold_crossed, Command,
-        FontBook, PointerButton, PointerEvent, Reader, Store, UiAction, UiLimits, Vec2,
+        display_imported_text, swipe_command, swipe_threshold_crossed, Action, Command, FontBook,
+        PointerButton, PointerEvent, Reader, Store, UiAction, UiLimits, Vec2,
         UNSUPPORTED_IMPORTED_CONTENT,
     };
     use std::{
@@ -2043,5 +2266,82 @@ mod tests {
 
         drop(reader);
         fs::remove_file(database).expect("remove test database");
+    }
+
+    #[test]
+    fn resume_reopens_saved_page_and_more_stays_targeted_without_marking_read(
+    ) -> Result<(), Box<dyn Error>> {
+        let database = std::env::temp_dir().join(format!(
+            "skullfeed-reader-resume-{}-{}.sqlite3",
+            std::process::id(),
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let paragraph =
+            "A café résumé paragraph that wraps across the reader and keeps its UTF-8 anchor. ";
+        let summary = paragraph.repeat(40);
+        let continuation = paragraph.repeat(35);
+        let edition = format!(
+            "# Resume edition 1\n\n## 1. Queue entry\n\nA short summary.\n\n### More\n\nQueue continuation.\n\n## 2. Target entry\n\n{summary}\n\n### Targeted More\n\n{continuation}\n"
+        );
+        let mut store = Store::open(&database)?;
+        store.import(edition.as_bytes())?;
+        let target_id = store.entries()?[1].id.clone();
+        store.apply(&target_id, Action::Open)?;
+        let revised_edition = edition.replacen("A short summary.", "An updated short summary.", 1);
+        store.import(revised_edition.as_bytes())?;
+        let mut reader = Reader::new(store)?;
+        reader.size = [540, 960];
+        reader.apply_layout_mode()?;
+        reader.open_entry(target_id.clone(), super::Page::Library, false)?;
+        assert!(reader.reading_pages.len() > 1);
+        assert!(
+            !reader
+                .reader_entry()?
+                .expect("target entry remains open")
+                .read
+        );
+
+        reader.navigate_reader_page(true)?;
+        let saved = reader
+            .reading_position
+            .clone()
+            .expect("navigated page has a document anchor");
+        assert_eq!(saved.occurrence_id, target_id);
+        assert_eq!(saved.revision, 2);
+        assert!(saved.utf8_offset > 0);
+        drop(reader);
+
+        let store = Store::open(&database)?;
+        let mut reader = Reader::new(store)?;
+        reader.size = [540, 960];
+        reader.apply_layout_mode()?;
+        reader.open_entry(target_id.clone(), super::Page::Library, false)?;
+        assert_eq!(reader.reading_position.as_ref(), Some(&saved));
+        assert!(!reader.show_more);
+
+        reader.open_more()?;
+        assert_eq!(reader.entry_id.as_deref(), Some(target_id.as_str()));
+        assert!(reader.show_more);
+        assert_eq!(
+            reader.reading_pages[reader.reading_page].part,
+            crate::data::DocumentPart::More
+        );
+        assert!(reader.reading_pages[reader.reading_page]
+            .content
+            .starts_with("Targeted More"));
+        assert!(reader.store.events()?.iter().any(|event| {
+            event.entry_id == target_id
+                && event.kind == crate::data::EventKind::Action(Action::More)
+        }));
+        assert!(
+            !reader
+                .reader_entry()?
+                .expect("target entry remains open")
+                .read
+        );
+
+        drop(reader);
+        fs::remove_file(database)?;
+        Ok(())
     }
 }

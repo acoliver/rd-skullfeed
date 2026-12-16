@@ -3,6 +3,7 @@
 import sqlite3
 import struct
 import tempfile
+from contextlib import ExitStack
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -120,6 +121,35 @@ class InteractionTests(unittest.TestCase):
                 "visual_reader_open.ocr.txt",
             ])
 
+    def test_home_screen_wait_asserts_the_app_content_is_not_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            screenshot = output / "home.png"
+            make_screen(screenshot)
+            with patch.object(visual.verify_emulator, "screencap", return_value=screenshot):
+                with patch.object(visual.verify_emulator, "recognize_screenshot",
+                                  return_value="Settings Calendar Skullfeed"):
+                    frame, text = visual.wait_for_ocr_state(
+                        "/fake/adb", output, "home", [], "Android Home",
+                        excluded=["Cadillac Desert", "CARD 1 OF 6", "OPEN SUMMARY"],
+                        timeout=0)
+            self.assertEqual(frame, screenshot)
+            self.assertEqual(text, "Settings Calendar Skullfeed")
+
+    def test_home_screen_wait_rejects_a_still_visible_deck(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            screenshot = output / "home.png"
+            make_screen(screenshot)
+            with patch.object(visual.verify_emulator, "screencap", return_value=screenshot):
+                with patch.object(visual.verify_emulator, "recognize_screenshot",
+                                  return_value="SKULLFEED CARD 1 OF 6 Cadillac Desert OPEN SUMMARY"):
+                    with self.assertRaisesRegex(ValueError, "Android Home"):
+                        visual.wait_for_ocr_state(
+                            "/fake/adb", output, "home", [], "Android Home",
+                            excluded=["Cadillac Desert", "CARD 1 OF 6", "OPEN SUMMARY"],
+                            timeout=0)
+
     def test_state_wait_reports_missing_ocr_text(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -179,6 +209,134 @@ class DatabaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected persisted events"):
                 visual.assert_database_state(database)
 
+    def test_lifecycle_database_comparison_uses_durable_logical_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.sqlite3"
+            after = Path(directory) / "after.sqlite3"
+            make_database(before)
+            make_database(after)
+            visual.assert_database_unchanged(before, after)
+
+            changed = Path(directory) / "changed.sqlite3"
+            make_database(changed, [
+                (1, OPEN_ID, FIRST_ID, "action", "open", None),
+                (2, SKIP_ID, FIRST_ID, "action", "skip", None),
+                (3, "event-undo", FIRST_ID, "undo", None, OPEN_ID),
+            ])
+            with self.assertRaisesRegex(ValueError, "SQLite state changed"):
+                visual.assert_database_unchanged(before, changed)
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_home_force_stop_and_pid_queries_are_serial_pinned(self):
+        outputs = [
+            SimpleNamespace(returncode=0, stdout="1234\n", stderr=""),
+            SimpleNamespace(returncode=0, stdout="", stderr=""),
+            SimpleNamespace(returncode=0, stdout="", stderr=""),
+            SimpleNamespace(returncode=1, stdout="", stderr=""),
+        ]
+        with patch.object(visual.verify_emulator.subprocess, "run", side_effect=outputs) as run:
+            self.assertEqual(visual.get_app_pid(
+                "/fake/adb", visual.PACKAGE_NAME, port=5560), 1234)
+            visual.send_home("/fake/adb", port=5560)
+            visual.force_stop_app("/fake/adb", visual.PACKAGE_NAME, port=5560)
+            self.assertIsNone(visual.get_app_pid(
+                "/fake/adb", visual.PACKAGE_NAME, port=5560))
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["/fake/adb", "-s", "emulator-5560", "shell", "pidof", visual.PACKAGE_NAME],
+            ["/fake/adb", "-s", "emulator-5560", "shell", "input", "keyevent", "3"],
+            ["/fake/adb", "-s", "emulator-5560", "shell", "am", "force-stop",
+             visual.PACKAGE_NAME],
+            ["/fake/adb", "-s", "emulator-5560", "shell", "pidof", visual.PACKAGE_NAME],
+        ])
+
+    def test_home_resume_force_stop_and_relaunch_preserve_pid_and_sqlite_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            baseline = output / "reader.sqlite3"
+            pids = iter([1234, 1234, None, 5678])
+            order = []
+            screenshots = []
+
+            def capture(adb, destination, package, *, name, **kwargs):
+                order.append(("snapshot", name))
+                return destination / name
+
+            def screenshot(adb, destination, name, expected, state, **kwargs):
+                order.append(("screenshot", name))
+                screenshots.append((name, tuple(expected), tuple(kwargs.get("excluded", []))))
+                return destination / f"{name}.png", "screen"
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(visual, "get_app_pid",
+                                                 side_effect=lambda *args, **kwargs: next(pids)))
+                stack.enter_context(patch.object(visual, "send_home",
+                                                 side_effect=lambda *args, **kwargs:
+                                                 order.append(("home",))))
+                stack.enter_context(patch.object(visual, "force_stop_app",
+                                                 side_effect=lambda *args, **kwargs:
+                                                 order.append(("force-stop",))))
+                stack.enter_context(patch.object(visual.verify_emulator, "launch_app",
+                                                 side_effect=lambda *args, **kwargs:
+                                                 order.append(("launch",))))
+                stack.enter_context(patch.object(visual, "wait_for_ocr_state",
+                                                 side_effect=screenshot))
+                stack.enter_context(patch.object(visual, "capture_database", side_effect=capture))
+                stack.enter_context(patch.object(
+                    visual, "assert_database_state",
+                    side_effect=lambda database: order.append(("validate", database.name))))
+                stack.enter_context(patch.object(
+                    visual, "assert_database_unchanged",
+                    side_effect=lambda original, current: order.append(("compare", current.name))))
+                visual.drive_app_lifecycle(
+                    "/fake/adb", output, visual.PACKAGE_NAME, visual.COMPONENT,
+                    baseline, port=5560, run_deadline=100)
+
+        self.assertEqual(order, [
+            ("home",), ("screenshot", "visual_after_home"),
+            ("snapshot", "reader_after_home.sqlite3"),
+            ("validate", "reader_after_home.sqlite3"),
+            ("compare", "reader_after_home.sqlite3"),
+            ("launch",), ("screenshot", "visual_after_resume"),
+            ("snapshot", "reader_after_resume.sqlite3"),
+            ("validate", "reader_after_resume.sqlite3"),
+            ("compare", "reader_after_resume.sqlite3"),
+            ("force-stop",), ("screenshot", "visual_after_force_stop"),
+            ("snapshot", "reader_after_force_stop.sqlite3"),
+            ("validate", "reader_after_force_stop.sqlite3"),
+            ("compare", "reader_after_force_stop.sqlite3"),
+            ("launch",), ("screenshot", "visual_after_relaunch"),
+            ("snapshot", "reader_after_relaunch.sqlite3"),
+            ("validate", "reader_after_relaunch.sqlite3"),
+            ("compare", "reader_after_relaunch.sqlite3"),
+        ])
+        self.assertEqual(screenshots, [
+            ("visual_after_home", (), tuple(visual.HOME_SCREEN_EXCLUDED)),
+            ("visual_after_resume", tuple(visual.DECK_OCR_EXPECTED), ()),
+            ("visual_after_force_stop", (), tuple(visual.HOME_SCREEN_EXCLUDED)),
+            ("visual_after_relaunch", tuple(visual.DECK_OCR_EXPECTED), ()),
+        ])
+
+    def test_resume_rejects_a_changed_process_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            baseline = output / "reader.sqlite3"
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(visual, "get_app_pid",
+                                                 side_effect=[1234, 4321]))
+                stack.enter_context(patch.object(visual, "send_home"))
+                stack.enter_context(patch.object(visual, "wait_for_ocr_state",
+                                                 return_value=(output / "screen.png", "screen")))
+                stack.enter_context(patch.object(visual, "capture_database",
+                                                 return_value=baseline))
+                stack.enter_context(patch.object(visual, "assert_database_state"))
+                stack.enter_context(patch.object(visual, "assert_database_unchanged"))
+                launch = stack.enter_context(patch.object(visual.verify_emulator, "launch_app"))
+                with self.assertRaisesRegex(ValueError, "changed.*PID: 1234 -> 4321"):
+                    visual.drive_app_lifecycle(
+                        "/fake/adb", output, visual.PACKAGE_NAME, visual.COMPONENT, baseline)
+            launch.assert_called_once()
+
 
 class RunTests(unittest.TestCase):
     def setUp(self):
@@ -218,11 +376,13 @@ class RunTests(unittest.TestCase):
                 patch.object(visual.verify_emulator, "dump_logcat"), \
                 patch.object(visual.verify_emulator, "kill_emulator",
                              side_effect=record("kill")) as kill:
-            visual.run(self.args)
+            with patch.object(visual, "drive_app_lifecycle",
+                              side_effect=record("lifecycle")):
+                visual.run(self.args)
 
         self.assertEqual(order, [
             "boot", "boot-wait", "size", "install", "clear", "launch",
-            "visual", "snapshot", "sqlite", "kill",
+            "visual", "snapshot", "sqlite", "lifecycle", "kill",
         ])
         self.assertEqual(boot.call_args.args, ("/fake/adb",))
         self.assertEqual(boot.call_args.kwargs["port"], 5560)

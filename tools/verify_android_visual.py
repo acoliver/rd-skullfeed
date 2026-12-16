@@ -37,6 +37,10 @@ BUTTON_ANCHORS = {
 SAMPLE_ENTRY_COUNT = 6
 FIRST_TITLE = "Cadillac Desert"
 SECOND_TITLE = "WEIRDest People in the World"
+DECK_OCR_EXPECTED = [
+    "SKULLFEED", "CARD 1 OF 6", "6 IN DECK", FIRST_TITLE, "OPEN SUMMARY", "UNDO",
+]
+HOME_SCREEN_EXCLUDED = [FIRST_TITLE, "CARD 1 OF 6", "OPEN SUMMARY"]
 
 
 def screenshot_dimensions(screenshot: Path) -> tuple[int, int]:
@@ -70,6 +74,7 @@ def wait_for_ocr_state(adb, output: Path, name: str, expected: list[str], state:
                        timeout: float = VISUAL_STATE_TIMEOUT, *,
                        port: int = verify_emulator.EMULATOR_PORT,
                        run_deadline: float | None = None,
+                       excluded: list[str] | None = None,
                        clock=time.monotonic, sleep=time.sleep) -> tuple[Path, str]:
     """Capture and OCR real screens until the requested visible state appears."""
     deadline = clock() + timeout
@@ -87,6 +92,14 @@ def wait_for_ocr_state(adb, output: Path, name: str, expected: list[str], state:
             # Tesseract often joins the card number and OF as e.g. 10F.
             text = re.sub(r"(CARD +[1-6]) *0F\b", r"\1 OF", text, flags=re.I)
             verify_emulator.assert_ocr_contains(text, expected, state)
+            if excluded:
+                normalized = verify_emulator.normalized_text(text)
+                visible = [item for item in excluded
+                           if verify_emulator.normalized_text(item) in normalized]
+                if visible:
+                    raise ValueError(
+                        f"{state} unexpectedly contains visible OCR text {visible!r}; "
+                        f"OCR was: {text!r}")
             return screenshot, text
         except ValueError as error:
             last_error = error
@@ -104,11 +117,8 @@ def drive_visual_interactions(adb, output: Path,
                               run_deadline: float | None = None, *,
                               clock=time.monotonic, sleep=time.sleep) -> None:
     """Use OCR-gated screenshots and touch input for compact Deck Open/Back/Undo."""
-    deck_expected = [
-        "SKULLFEED", "CARD 1 OF 6", "6 IN DECK", FIRST_TITLE, "OPEN SUMMARY", "UNDO",
-    ]
     start, _ = wait_for_ocr_state(
-        adb, output, "visual_deck_start", deck_expected, "initial compact Deck",
+        adb, output, "visual_deck_start", DECK_OCR_EXPECTED, "initial compact Deck",
         timeout=verify_emulator.STARTUP_TIMEOUT, port=port, run_deadline=run_deadline,
         clock=clock, sleep=sleep)
     width, height = screenshot_dimensions(start)
@@ -124,7 +134,7 @@ def drive_visual_interactions(adb, output: Path,
     verify_emulator.tap(adb, back_x, back_y, port=port, run_deadline=run_deadline)
 
     deck_after_back, _ = wait_for_ocr_state(
-        adb, output, "visual_deck_after_back", deck_expected, "Deck after Back",
+        adb, output, "visual_deck_after_back", DECK_OCR_EXPECTED, "Deck after Back",
         port=port, run_deadline=run_deadline, clock=clock, sleep=sleep)
     deck_width, deck_height = screenshot_dimensions(deck_after_back)
     verify_emulator.swipe(
@@ -142,15 +152,16 @@ def drive_visual_interactions(adb, output: Path,
     verify_emulator.tap(adb, undo_x, undo_y, port=port, run_deadline=run_deadline)
 
     wait_for_ocr_state(
-        adb, output, "visual_deck_after_undo", deck_expected, "Deck after Undo",
+        adb, output, "visual_deck_after_undo", DECK_OCR_EXPECTED, "Deck after Undo",
         port=port, run_deadline=run_deadline, clock=clock, sleep=sleep)
 
 
 def capture_database(adb, output: Path, package: str = PACKAGE_NAME,
                      port: int = verify_emulator.EMULATOR_PORT,
-                     run_deadline: float | None = None) -> Path:
+                     run_deadline: float | None = None, *,
+                     name: str = "reader.sqlite3") -> Path:
     """Read the app-private SQLite file through run-as without modifying it."""
-    database = output / "reader.sqlite3"
+    database = output / name
     result = verify_emulator.subprocess.run(
         verify_emulator.adb_command(
             adb, "exec-out", "run-as", package, "cat", "files/reader.sqlite3", port=port),
@@ -165,6 +176,47 @@ def capture_database(adb, output: Path, package: str = PACKAGE_NAME,
         raise ValueError(f"run-as returned an empty SQLite database for {package}")
     database.write_bytes(result.stdout)
     return database
+
+
+def send_home(adb, port: int = verify_emulator.EMULATOR_PORT,
+              run_deadline: float | None = None) -> None:
+    """Send Android Home to the selected disposable emulator."""
+    verify_emulator.subprocess.run(
+        verify_emulator.adb_command(adb, "shell", "input", "keyevent", "3", port=port),
+        capture_output=True,
+        timeout=verify_emulator.bounded_timeout(ADB_TIMEOUT, run_deadline),
+        check=True)
+
+
+def force_stop_app(adb, package: str = PACKAGE_NAME,
+                   port: int = verify_emulator.EMULATOR_PORT,
+                   run_deadline: float | None = None) -> None:
+    """Force-stop only the diagnostic package on the selected emulator."""
+    verify_emulator.subprocess.run(
+        verify_emulator.adb_command(adb, "shell", "am", "force-stop", package, port=port),
+        capture_output=True,
+        timeout=verify_emulator.bounded_timeout(ADB_TIMEOUT, run_deadline),
+        check=True)
+
+
+def get_app_pid(adb, package: str = PACKAGE_NAME,
+                port: int = verify_emulator.EMULATOR_PORT,
+                run_deadline: float | None = None) -> int | None:
+    """Return the selected package's process ID, or None if it is not running."""
+    result = verify_emulator.subprocess.run(
+        verify_emulator.adb_command(adb, "shell", "pidof", package, port=port),
+        capture_output=True, text=True,
+        timeout=verify_emulator.bounded_timeout(ADB_TIMEOUT, run_deadline),
+        check=False)
+    output = result.stdout.strip()
+    if result.returncode == 1 and not output and not result.stderr.strip():
+        return None
+    if result.returncode != 0:
+        raise ValueError(f"could not query {package} process ID: {result.stderr.strip()}")
+    pids = output.split()
+    if not pids or any(not pid.isdecimal() for pid in pids):
+        raise ValueError(f"invalid process ID response for {package}: {output!r}")
+    return int(pids[0])
 
 
 def assert_database_state(database: Path) -> None:
@@ -244,6 +296,79 @@ def assert_database_state(database: Path) -> None:
             f"Undo did not restore the exact initial deck state: {unexpected_state!r}")
 
 
+def _database_logical_state(database: Path) -> tuple[str, ...]:
+    if not database.is_file():
+        raise ValueError(f"Android SQLite evidence missing: {database}")
+    uri = database.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise ValueError(f"Android SQLite integrity check failed: {integrity}")
+        return tuple(connection.iterdump())
+
+
+def assert_database_unchanged(before: Path, after: Path) -> None:
+    """Require the durable SQLite schema and contents to survive a lifecycle step."""
+    if _database_logical_state(before) != _database_logical_state(after):
+        raise ValueError(f"Android SQLite state changed across lifecycle: {after}")
+
+
+def _assert_lifecycle_database(adb, output: Path, package: str, baseline: Path,
+                               phase: str, port: int,
+                               run_deadline: float | None) -> None:
+    database = capture_database(
+        adb, output, package, port=port, run_deadline=run_deadline,
+        name=f"reader_after_{phase}.sqlite3")
+    assert_database_state(database)
+    assert_database_unchanged(baseline, database)
+
+
+def drive_app_lifecycle(adb, output: Path, package: str, component: str,
+                        baseline: Path,
+                        port: int = verify_emulator.EMULATOR_PORT,
+                        run_deadline: float | None = None) -> None:
+    """Verify Home/resume and force-stop/relaunch screens and durable app state."""
+    initial_pid = get_app_pid(adb, package, port=port, run_deadline=run_deadline)
+    if initial_pid is None:
+        raise ValueError(f"{package} is not running before Android Home")
+
+    send_home(adb, port=port, run_deadline=run_deadline)
+    wait_for_ocr_state(
+        adb, output, "visual_after_home", [], "Android Home after Home",
+        port=port, run_deadline=run_deadline, excluded=HOME_SCREEN_EXCLUDED)
+    _assert_lifecycle_database(adb, output, package, baseline, "home", port, run_deadline)
+
+    verify_emulator.launch_app(adb, component, port=port, run_deadline=run_deadline)
+    resumed_pid = get_app_pid(adb, package, port=port, run_deadline=run_deadline)
+    if resumed_pid != initial_pid:
+        raise ValueError(
+            f"resuming from Android Home changed {package} PID: "
+            f"{initial_pid} -> {resumed_pid}")
+    wait_for_ocr_state(
+        adb, output, "visual_after_resume", DECK_OCR_EXPECTED,
+        "Deck after resuming from Android Home", port=port, run_deadline=run_deadline)
+    _assert_lifecycle_database(adb, output, package, baseline, "resume", port, run_deadline)
+
+    force_stop_app(adb, package, port=port, run_deadline=run_deadline)
+    if get_app_pid(adb, package, port=port, run_deadline=run_deadline) is not None:
+        raise ValueError(f"{package} process remained alive after force-stop")
+    wait_for_ocr_state(
+        adb, output, "visual_after_force_stop", [], "Android Home after force-stop",
+        port=port, run_deadline=run_deadline, excluded=HOME_SCREEN_EXCLUDED)
+    _assert_lifecycle_database(
+        adb, output, package, baseline, "force_stop", port, run_deadline)
+
+    verify_emulator.launch_app(adb, component, port=port, run_deadline=run_deadline)
+    wait_for_ocr_state(
+        adb, output, "visual_after_relaunch", DECK_OCR_EXPECTED,
+        "Deck after process relaunch", port=port, run_deadline=run_deadline)
+    relaunched_pid = get_app_pid(adb, package, port=port, run_deadline=run_deadline)
+    if relaunched_pid is None:
+        raise ValueError(f"{package} process did not start after force-stop")
+    _assert_lifecycle_database(
+        adb, output, package, baseline, "relaunch", port, run_deadline)
+
+
 def run(args) -> None:
     adb = verify_emulator.find_adb()
     apk = verify_emulator.validate_apk(args.apk)
@@ -275,6 +400,9 @@ def run(args) -> None:
         database = capture_database(adb, output, package, port=port,
                                     run_deadline=run_deadline)
         assert_database_state(database)
+        drive_app_lifecycle(
+            adb, output, package, component, database, port=port,
+            run_deadline=run_deadline)
     except Exception:
         try:
             verify_emulator.dump_logcat(adb, output, port=port, run_deadline=run_deadline)
