@@ -1,4 +1,39 @@
-use reader_core::{Action, SyncBatch, SyncEvent, SyncEventKind, SyncReadSource, SyncState};
+use reader_core::{
+    Action, ReadingPosition, ReadingPositionLookup, Store, StoreError, SyncBatch, SyncError,
+    SyncEvent, SyncEventKind, SyncReadSource, SyncState,
+};
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
+const EDITION: &str = include_str!("../../dev-docs/sample-edition.md");
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new() -> Self {
+        let id = NEXT_DB.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "reader-core-sync-{}-{id}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+    }
+}
 
 fn event(id: &str, entry_id: &str, parents: &[&str], action: Action) -> SyncEvent {
     SyncEvent {
@@ -249,4 +284,188 @@ fn long_reversed_history_resolves_transitive_writes_without_recursion() {
         .reconcile_batch(&batch(0, 5001, changes))
         .unwrap();
     assert!(!state.projection("one").saved);
+}
+
+#[test]
+fn store_persists_normalized_sync_history_and_replays_after_reopening() {
+    let db = TestDb::new();
+    let batch = batch(
+        0,
+        12,
+        vec![
+            event("child", "entry-1", &["root-z", "root-a"], Action::Read),
+            undo_event("undo-root", "entry-1", &["root-z"], "root-z"),
+            read_event(
+                "manual-read-state",
+                "entry-1",
+                &["root-a"],
+                false,
+                SyncReadSource::Manual,
+            ),
+            event("root-z", "entry-1", &[], Action::Save),
+            event("root-a", "entry-1", &[], Action::Open),
+        ],
+    );
+
+    let expected = {
+        let mut store = Store::open(db.path()).expect("open store");
+        store
+            .reconcile_sync_batch(&batch)
+            .expect("persist sync batch")
+    };
+
+    let mut reopened = Store::open(db.path()).expect("reopen store");
+    let restored = reopened.sync_state().expect("load sync state");
+    assert_eq!(restored, expected);
+    assert_eq!(restored.cursor(), 12);
+    assert_eq!(
+        restored
+            .events()
+            .find(|event| event.id == "child")
+            .unwrap()
+            .causal_parents,
+        vec!["root-a", "root-z"]
+    );
+
+    assert_eq!(
+        reopened
+            .reconcile_sync_batch(&batch)
+            .expect("replay acknowledged batch"),
+        restored
+    );
+    drop(reopened);
+    assert_eq!(
+        Store::open(db.path())
+            .unwrap()
+            .sync_state()
+            .expect("reload replayed state"),
+        restored
+    );
+}
+
+#[test]
+fn store_rejects_conflicting_event_ids_without_advancing_the_cursor() {
+    let db = TestDb::new();
+    let mut store = Store::open(db.path()).expect("open store");
+    store
+        .reconcile_sync_batch(&batch(
+            0,
+            1,
+            vec![event("same-id", "entry-1", &[], Action::Save)],
+        ))
+        .expect("persist original event");
+
+    let conflict = store.reconcile_sync_batch(&batch(
+        1,
+        2,
+        vec![event("same-id", "entry-1", &[], Action::Unsave)],
+    ));
+
+    assert!(matches!(
+        conflict,
+        Err(StoreError::Sync(SyncError::ConflictingEventId { event_id })) if event_id == "same-id"
+    ));
+    let state = store.sync_state().expect("read unchanged state");
+    assert_eq!(state.cursor(), 1);
+    assert_eq!(state.events().count(), 1);
+    assert!(state.projection("entry-1").saved);
+}
+
+#[test]
+fn store_rolls_back_new_events_when_cursor_update_fails() {
+    let db = TestDb::new();
+    let mut store = Store::open(db.path()).expect("open store");
+    let connection = Connection::open(db.path()).expect("open trigger connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_sync_cursor_update
+             BEFORE UPDATE OF cursor ON sync_metadata
+             BEGIN
+                SELECT RAISE(ABORT, 'injected cursor failure');
+             END;",
+        )
+        .expect("install failure trigger");
+
+    assert!(store
+        .reconcile_sync_batch(&batch(
+            0,
+            2,
+            vec![event("not-committed", "entry-1", &[], Action::Save)],
+        ))
+        .is_err());
+    let unchanged = store.sync_state().expect("load rolled-back state");
+    assert_eq!(unchanged.cursor(), 0);
+    assert_eq!(unchanged.events().count(), 0);
+
+    connection
+        .execute_batch("DROP TRIGGER fail_sync_cursor_update;")
+        .expect("remove failure trigger");
+    store
+        .reconcile_sync_batch(&batch(
+            0,
+            2,
+            vec![event("not-committed", "entry-1", &[], Action::Save)],
+        ))
+        .expect("persist batch after rollback");
+    assert_eq!(store.sync_state().unwrap().cursor(), 2);
+}
+
+#[test]
+fn schema_v1_and_v2_migrations_preserve_existing_store_data() {
+    for version in [1, 2] {
+        let db = TestDb::new();
+        let (entry_id, events, position) = {
+            let mut store = Store::open(db.path()).expect("create current store");
+            store.import(EDITION.as_bytes()).expect("import edition");
+            let entry_id = store.entries().unwrap()[0].id.clone();
+            store.apply(&entry_id, Action::Save).unwrap();
+            let events = store.events().unwrap();
+            let position = ReadingPosition {
+                occurrence_id: entry_id.clone(),
+                revision: 1,
+                section_id: "section-1".to_owned(),
+                block_id: "block-1".to_owned(),
+                utf8_offset: 7,
+            };
+            store.save_reading_position(&position).unwrap();
+            (entry_id, events, position)
+        };
+
+        let legacy = Connection::open(db.path()).expect("open legacy database");
+        legacy
+            .execute_batch(
+                "DROP TABLE sync_event_parents;
+                 DROP TABLE sync_events;
+                 DROP TABLE sync_metadata;",
+            )
+            .expect("remove sync schema before migration");
+        if version == 1 {
+            legacy
+                .execute_batch("DROP TABLE reading_positions;")
+                .expect("remove v2 table for v1 fixture");
+        }
+        legacy
+            .pragma_update(None, "user_version", version)
+            .expect("set legacy schema version");
+        drop(legacy);
+
+        let migrated = Store::open(db.path()).expect("migrate legacy store");
+        assert_eq!(migrated.events().unwrap(), events);
+        let entry = migrated
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == entry_id)
+            .unwrap();
+        assert!(entry.saved);
+        assert_eq!(migrated.sync_state().unwrap(), SyncState::default());
+        if version == 2 {
+            assert_eq!(
+                migrated.reading_position(&entry_id, 1).unwrap(),
+                Some(ReadingPositionLookup::Current(position))
+            );
+        } else {
+            assert_eq!(migrated.reading_position(&entry_id, 1).unwrap(), None);
+        }
+    }
 }

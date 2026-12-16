@@ -10,6 +10,7 @@ mod anchors;
 mod document;
 mod markdown;
 mod sync;
+mod sync_store;
 pub use anchors::{ReadingPosition, ReadingPositionLookup};
 pub use document::{
     Document, DocumentBlock, DocumentBlockKind, DocumentLink, DocumentPart, DocumentPositionError,
@@ -20,7 +21,7 @@ pub use sync::{
     SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncProjection, SyncReadSource, SyncState,
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -67,6 +68,8 @@ pub enum StoreError {
     NotFound(String),
     NothingToUndo,
     EventAlreadyUndone(String),
+    Sync(SyncError),
+    SyncCursorOutOfRange(u64),
     UnsupportedSchema(i64),
     CorruptDatabase(String),
 }
@@ -82,6 +85,10 @@ impl fmt::Display for StoreError {
             Self::NotFound(message) => write!(f, "not found: {message}"),
             Self::NothingToUndo => write!(f, "there is no action to undo"),
             Self::EventAlreadyUndone(id) => write!(f, "event {id} has already been undone"),
+            Self::Sync(error) => write!(f, "sync batch rejected: {error}"),
+            Self::SyncCursorOutOfRange(cursor) => {
+                write!(f, "sync cursor {cursor} exceeds SQLite's integer range")
+            }
             Self::UnsupportedSchema(version) => {
                 write!(f, "database schema version {version} is not supported")
             }
@@ -94,6 +101,7 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sql(error) => Some(error),
+            Self::Sync(error) => Some(error),
             _ => None,
         }
     }
@@ -161,13 +169,19 @@ impl Store {
                 )?;
                 transaction.commit()?;
             }
-            1 | SCHEMA_VERSION => {}
+            1 | 2 | SCHEMA_VERSION => {}
             other => return Err(StoreError::UnsupportedSchema(other)),
+        }
+        if version < 2 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            anchors::migrate(&transaction)?;
+            transaction.commit()?;
         }
         if version < SCHEMA_VERSION {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            anchors::migrate(&transaction)?;
+            sync_store::migrate(&transaction)?;
             transaction.commit()?;
         }
 
@@ -186,6 +200,19 @@ impl Store {
         revision: i64,
     ) -> Result<Option<ReadingPositionLookup>, StoreError> {
         anchors::lookup(&self.connection, occurrence_id, revision)
+    }
+
+    /// Atomically reconciles sync history and advances its server cursor.
+    pub fn reconcile_sync_batch(&mut self, batch: &SyncBatch) -> Result<SyncState, StoreError> {
+        sync_store::reconcile(&mut self.connection, batch)
+    }
+
+    /// Reconstructs and validates durable sync history from SQLite.
+    pub fn sync_state(&self) -> Result<SyncState, StoreError> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let state = sync_store::load_state(&snapshot)?;
+        snapshot.commit()?;
+        Ok(state)
     }
 
     pub fn import(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
