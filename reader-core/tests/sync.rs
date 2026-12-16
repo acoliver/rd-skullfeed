@@ -437,7 +437,8 @@ fn schema_v1_and_v2_migrations_preserve_existing_store_data() {
         let legacy = Connection::open(db.path()).expect("open legacy database");
         legacy
             .execute_batch(
-                "DROP TABLE local_sync_outbox;
+                "DROP TABLE research_jobs;
+                 DROP TABLE local_sync_outbox;
                  ALTER TABLE sync_metadata DROP COLUMN device_id;
                  DROP TABLE sync_event_parents;
                  DROP TABLE sync_events;
@@ -670,7 +671,8 @@ fn schema_v3_migration_backfills_local_actions_without_uploading_inbound_events(
     let legacy = Connection::open(db.path()).expect("open v3 database");
     legacy
         .execute_batch(
-            "DROP TABLE local_sync_outbox;
+            "DROP TABLE research_jobs;
+             DROP TABLE local_sync_outbox;
              DELETE FROM sync_event_parents;
              DELETE FROM sync_events WHERE event_id <> 'inbound-v3';
              ALTER TABLE sync_metadata DROP COLUMN device_id;
