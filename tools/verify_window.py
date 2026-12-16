@@ -29,7 +29,7 @@ FRAME_SETTLE_SECONDS = 0.4
 STATE_TIMEOUT = 60
 MIN_FRAME_DIFFERENCE = 0.001
 SKIPPED_CARD_TITLE = "the man who mistook his wife for a hat"
-POINTER_BUTTON_ANCHORS = {"UNDO": (0.035, 0.22, 0.13), "OPEN": (0.33, 0.51, 0.21)}
+POINTER_BUTTON_ANCHORS = {"SKIP": (0.54, 0.71, 0.21), "UNDO": (0.035, 0.22, 0.13), "OPEN": (0.33, 0.51, 0.21)}
 
 
 def prerequisites():
@@ -378,7 +378,7 @@ def run_pointer_smoke(output: Path, tools, binary: Path, display: str, log):
         deck_start = capture_state(
             tools, display, window_id, output, "pointer-deck-start",
             "cadillac desert", "card 1", "6 in deck")
-        key(tools["xdotool"], display, window_id, "Left")
+        click(tools["xdotool"], display, window_id, *pointer_button_center(width, height, "SKIP"))
         deck_skipped = capture_state(
             tools, display, window_id, output, "pointer-deck-after-skip",
             "weirdest people", "5 in deck")

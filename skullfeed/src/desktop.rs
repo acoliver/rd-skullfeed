@@ -126,6 +126,7 @@ struct Reader {
     layout_size: [u32; 2],
     last_pointer: Option<[f64; 2]>,
     pointer_start: Option<[f64; 2]>,
+    published_size: Option<[u32; 2]>,
     cancelled_pointer: bool,
     commands: HashMap<ObjectHandle, Command>,
     button_objects: HashMap<&'static str, ObjectHandle>,
@@ -181,6 +182,7 @@ impl Reader {
             layout_size: WINDOW_SIZE,
             last_pointer: None,
             pointer_start: None,
+            published_size: None,
             cancelled_pointer: false,
             commands: HashMap::new(),
             button_objects: HashMap::new(),
@@ -686,6 +688,7 @@ impl Reader {
         if self.size == self.layout_size {
             return Ok(());
         }
+        self.published_size = None;
         let [width, height] = self.size;
         if width > height && (height < 740 || cfg!(target_os = "android")) {
             self.apply_landscape_layout()?;
@@ -1050,6 +1053,7 @@ impl Reader {
     }
 
     fn refresh(&mut self) -> Result<(), String> {
+        self.published_size = None;
         let entries = self.store.entries().map_err(|error| error.to_string())?;
         self.refresh_deck(&entries)?;
         self.refresh_reader(&entries)?;
@@ -1767,12 +1771,22 @@ impl Reader {
     }
 
     fn publish(&mut self, host: &mut RetainedHost) -> Result<(), String> {
-        self.size = host.size();
+        let host_size = host.size();
+        if self.size != host_size {
+            self.size = host_size;
+            self.published_size = None;
+            if !self.size.contains(&0) {
+                self.apply_layout_mode()?;
+                self.refresh()?;
+            }
+        }
         if self.size.contains(&0) {
             return Ok(());
         }
         self.apply_layout_mode()?;
-        self.refresh()?;
+        if self.published_size == Some(self.size) {
+            return Ok(());
+        }
         let layout = self.layout()?;
         host.set_accessibility(
             self.router
@@ -1786,7 +1800,9 @@ impl Reader {
             .map_err(|error| error.to_string())?;
         let overlay = UiOverlay::new(plan).map_err(|error| error.to_string())?;
         host.apply(RetainedUpdate::Ui(Arc::new(overlay)))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.published_size = Some(self.size);
+        Ok(())
     }
 }
 
@@ -1804,6 +1820,14 @@ impl RetainedDriver for Reader {
         self.handle_inbox_event(event)?;
 
         match event {
+            RetainedEvent::Input(RetainedInput::Resized(size)) if self.size == *size => {}
+            RetainedEvent::Accessibility(_) | RetainedEvent::Input(_) => {
+                self.published_size = None;
+            }
+            _ => {}
+        }
+
+        match event {
             RetainedEvent::Accessibility(request) => {
                 let layout = self.layout()?;
                 let response = self
@@ -1813,9 +1837,12 @@ impl RetainedDriver for Reader {
                 self.handle_response(response.actions, host)?;
             }
             RetainedEvent::Input(RetainedInput::Resized(size)) => {
-                self.size = *size;
-                if !size.contains(&0) {
-                    self.apply_layout_mode()?;
+                if self.size != *size {
+                    self.size = *size;
+                    if !size.contains(&0) {
+                        self.apply_layout_mode()?;
+                        self.refresh()?;
+                    }
                 }
             }
             RetainedEvent::Input(
@@ -2200,15 +2227,16 @@ fn store_at(directory: &Path) -> Result<Store, Box<dyn Error>> {
 mod tests {
     use super::reading::plain_heading;
     use super::{
-        display_imported_text, swipe_command, swipe_threshold_crossed, Action, Command, FontBook,
-        PointerButton, PointerEvent, Reader, Store, UiAction, UiLimits, Vec2,
-        UNSUPPORTED_IMPORTED_CONTENT,
+        display_imported_text, empty_scene, swipe_command, swipe_threshold_crossed, viewer_options,
+        Action, Command, FontBook, PointerButton, PointerEvent, Reader, Store, UiAction, UiLimits,
+        Vec2, UNSUPPORTED_IMPORTED_CONTENT,
     };
     use std::{
         error::Error,
         fs,
         sync::atomic::{AtomicU64, Ordering},
     };
+    use worldrunner::scene::viewer::RetainedHost;
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
@@ -2278,6 +2306,28 @@ mod tests {
             reader.router.semantics[&button].label.as_deref(),
             Some("[ UNSAVE ]")
         );
+    }
+
+    #[test]
+    fn idle_updates_do_not_republish_the_reader_overlay() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store
+            .import(include_bytes!("../../dev-docs/sample-edition.md"))
+            .unwrap();
+        let mut reader = Reader::new(store).unwrap();
+        let mut host = RetainedHost::new(empty_scene().unwrap(), viewer_options()).unwrap();
+
+        reader.publish(&mut host).unwrap();
+        let published = host.accepted_generation();
+        reader.publish(&mut host).unwrap();
+        assert_eq!(host.accepted_generation(), published);
+
+        reader.refresh().unwrap();
+        reader.publish(&mut host).unwrap();
+        let refreshed = host.accepted_generation();
+        assert!(refreshed > published);
+        reader.publish(&mut host).unwrap();
+        assert_eq!(host.accepted_generation(), refreshed);
     }
 
     #[test]
