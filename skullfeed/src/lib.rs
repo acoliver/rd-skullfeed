@@ -1,4 +1,5 @@
 pub use reader_core as data;
+pub mod hosted_search;
 pub mod inference;
 pub mod research;
 pub mod worker;
