@@ -306,6 +306,11 @@ def assert_database_state(database: Path) -> None:
             "FROM events ORDER BY sequence"
         ).fetchall()
 
+        pending = connection.execute(
+            "SELECT sequence, local_event_id, wire_event_id, acknowledged "
+            "FROM local_sync_outbox ORDER BY sequence"
+        ).fetchall()
+
     if len(entries) != SAMPLE_ENTRY_COUNT:
         raise ValueError(
             f"expected the six-card sample edition in Android SQLite, found {len(entries)} entries")
@@ -330,6 +335,11 @@ def assert_database_state(database: Path) -> None:
         raise ValueError("Open and Skip events do not have distinct persisted event IDs")
     if events[2][5] != events[1][1]:
         raise ValueError("Undo did not target the Skip event")
+
+    if ([(seq, local, ack) for seq, local, _, ack in pending]
+            != [(event[0], event[1], 0) for event in events]
+            or len({wire for _, _, wire, _ in pending if wire}) != len(events)):
+        raise ValueError("expected a distinct pending outbox ID for every local event")
 
     undone = {target for _, _, _, kind, _, target in events if kind == "undo"}
     state = {

@@ -42,6 +42,8 @@ def make_database(path, events=None):
         connection.executescript(
             "CREATE TABLE editions (edition_id TEXT, series TEXT, edition_number INTEGER);"
             "CREATE TABLE entries (entry_id TEXT, edition_id TEXT, ordinal INTEGER, title TEXT);"
+            "CREATE TABLE local_sync_outbox (sequence INTEGER, local_event_id TEXT, "
+            "wire_event_id TEXT, acknowledged INTEGER);"
             "CREATE TABLE events (sequence INTEGER, event_id TEXT, entry_id TEXT, "
             "kind TEXT, action TEXT, target_event_id TEXT);"
         )
@@ -52,6 +54,8 @@ def make_database(path, events=None):
              for index, title in enumerate(TITLES, start=1)],
         )
         connection.executemany("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)", events)
+        connection.execute(
+            "INSERT INTO local_sync_outbox SELECT sequence, event_id, 'wire-' || sequence, 0 FROM events")
         connection.commit()
     finally:
         connection.close()
@@ -348,6 +352,19 @@ class DatabaseTests(unittest.TestCase):
                 (4, "unexpected", FIRST_ID, "action", "save", None),
             ])
             with self.assertRaisesRegex(ValueError, "unexpected persisted events"):
+                visual.assert_database_state(database)
+
+    def test_duplicate_wire_ids_fail_even_when_local_events_are_correct(self):
+        with tempfile.TemporaryDirectory() as temp:
+            database = Path(temp) / "reader.sqlite3"
+            make_database(database)
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute("UPDATE local_sync_outbox SET wire_event_id = 'duplicate'")
+                connection.commit()
+            finally:
+                connection.close()
+            with self.assertRaisesRegex(ValueError, "outbox"):
                 visual.assert_database_state(database)
 
     def test_lifecycle_database_comparison_uses_durable_logical_state(self):
