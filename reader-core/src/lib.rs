@@ -9,6 +9,7 @@ use std::path::Path;
 mod anchors;
 mod document;
 mod jobs;
+pub use jobs::research_output_digest;
 mod markdown;
 mod sync;
 mod sync_store;
@@ -414,6 +415,53 @@ impl Store {
     /// Cancels queued or running work; repeating cancellation is safe.
     pub fn cancel_research_job(&mut self, job_id: &str) -> Result<(), StoreError> {
         jobs::cancel(&mut self.connection, job_id)
+    }
+
+    /// Checks a dispatched lease and its content revision without changing the checkpoint.
+    pub fn validate_research_lease(
+        &self,
+        dispatched: &ResearchJob,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let current = jobs::get(&snapshot, &dispatched.id)?;
+        let mut expected = dispatched.clone();
+        expected.cursor.clone_from(&current.cursor);
+        if current != expected || dispatched.owner.is_none() {
+            return Err(StoreError::StaleResearchAttempt(dispatched.id.clone()));
+        }
+        jobs::validate_lease(
+            &snapshot,
+            &current,
+            dispatched.owner.as_deref().unwrap_or_default(),
+            dispatched.attempt,
+            now,
+        )?;
+        snapshot.commit()?;
+        Ok(())
+    }
+
+    /// A worker may cancel its own live attempt, never its replacement.
+    pub fn cancel_research_attempt(
+        &mut self,
+        job: &ResearchJob,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = jobs::get(&tx, &job.id)?;
+        let owner = job
+            .owner
+            .as_deref()
+            .ok_or_else(|| StoreError::StaleResearchAttempt(job.id.clone()))?;
+        jobs::validate_lease(&tx, &current, owner, job.attempt, now)?;
+        tx.execute(
+            "UPDATE research_jobs SET status = 'cancelled' WHERE job_id = ?1",
+            [&job.id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Reads the durable job state, including its last checkpoint and output digest.

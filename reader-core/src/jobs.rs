@@ -232,7 +232,7 @@ pub(crate) fn complete(
     output: &[u8],
     now: i64,
 ) -> Result<String, StoreError> {
-    let output_hash = digest_hex(output);
+    let output_hash = research_output_digest(output);
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let job = load_job(&transaction, job_id)?;
     if job.status == ResearchJobStatus::Completed {
@@ -342,7 +342,7 @@ fn decode_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResearchJob> {
     })
 }
 
-fn validate_lease(
+pub(crate) fn validate_lease(
     connection: &Connection,
     job: &ResearchJob,
     owner: &str,
@@ -384,7 +384,8 @@ fn ensure_current_revision(
     }
 }
 
-fn digest_hex(output: &[u8]) -> String {
+/// SHA-256 identifier used for staging and completing a research result.
+pub fn research_output_digest(output: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(64);
     for byte in Sha256::digest(output) {
