@@ -6,10 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+mod anchors;
 mod markdown;
+pub use anchors::{ReadingPosition, ReadingPositionLookup};
 use markdown::parse_edition;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -52,6 +54,7 @@ pub struct Event {
 pub enum StoreError {
     Sql(rusqlite::Error),
     InvalidEdition(String),
+    InvalidReadingPosition(String),
     NotFound(String),
     NothingToUndo,
     EventAlreadyUndone(String),
@@ -64,6 +67,9 @@ impl fmt::Display for StoreError {
         match self {
             Self::Sql(error) => write!(f, "SQLite error: {error}"),
             Self::InvalidEdition(message) => write!(f, "invalid edition: {message}"),
+            Self::InvalidReadingPosition(message) => {
+                write!(f, "invalid reading position: {message}")
+            }
             Self::NotFound(message) => write!(f, "not found: {message}"),
             Self::NothingToUndo => write!(f, "there is no action to undo"),
             Self::EventAlreadyUndone(id) => write!(f, "event {id} has already been undone"),
@@ -146,11 +152,31 @@ impl Store {
                 )?;
                 transaction.commit()?;
             }
-            SCHEMA_VERSION => {}
+            1 | SCHEMA_VERSION => {}
             other => return Err(StoreError::UnsupportedSchema(other)),
+        }
+        if version < SCHEMA_VERSION {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            anchors::migrate(&transaction)?;
+            transaction.commit()?;
         }
 
         Ok(Self { connection })
+    }
+
+    /// Saves or replaces the resume location for an occurrence and revision.
+    pub fn save_reading_position(&mut self, position: &ReadingPosition) -> Result<(), StoreError> {
+        anchors::save(&self.connection, position)
+    }
+
+    /// Returns the exact-revision location or explicitly reports a changed revision.
+    pub fn reading_position(
+        &self,
+        occurrence_id: &str,
+        revision: i64,
+    ) -> Result<Option<ReadingPositionLookup>, StoreError> {
+        anchors::lookup(&self.connection, occurrence_id, revision)
     }
 
     pub fn import(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
