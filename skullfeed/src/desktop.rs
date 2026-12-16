@@ -155,7 +155,7 @@ impl Reader {
         reader
             .set_page(Page::Deck)
             .map_err(|error| error.to_string())?;
-        reader.refresh().map_err(|error| error.clone())?;
+        reader.refresh()?;
         Ok(reader)
     }
 
@@ -556,6 +556,10 @@ impl Reader {
 
     fn set_page(&mut self, page: Page) -> Result<(), worldrunner::simulation::WorldError> {
         self.page = page;
+        if page != Page::Reader {
+            self.entry_id = None;
+            self.show_more = false;
+        }
         self.world.set_active(self.groups[0], page == Page::Deck)?;
         self.world.set_active(
             self.groups[1],
@@ -612,10 +616,7 @@ impl Reader {
                 "DECK_SUMMARY",
                 "Explore your saved ideas in Library, or revisit a decision in History.",
             )?;
-            self.set_label(
-                "DECK_MORE",
-                "New editions can be imported when the reader store is connected.",
-            )?;
+            self.set_label("DECK_MORE", "Saved ideas remain available offline.")?;
         }
         Ok(())
     }
@@ -937,6 +938,17 @@ impl Reader {
     ) -> Result<(), String> {
         if !pressed || repeat {
             return Ok(());
+        }
+        let shortcut = match (self.page, key) {
+            (_, "u") => Some(Command::Undo),
+            (_, "l") => Some(Command::Navigate(Page::Library)),
+            (_, "h") => Some(Command::Navigate(Page::History)),
+            (Page::Reader, "s") => Some(Command::ToggleSaved),
+            (Page::Reader, "r") => Some(Command::ToggleRead),
+            _ => None,
+        };
+        if let Some(command) = shortcut {
+            return self.execute(command, host);
         }
         if key == "escape" {
             if self.page == Page::Reader {

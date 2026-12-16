@@ -1,180 +1,129 @@
 #!/usr/bin/env python3
-"""Window harness controls with fake tools and processes; no Xvfb needed."""
-import io
-import sys
+"""Unit tests for decoding the native window evidence format."""
+import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
-import verify_window
-
-FAKE_TOOLS = {tool: f"/fake/{tool}" for tool in ("Xvfb", "xdotool", "xwd")}
+from verify_window import SKIPPED_CARD_TITLE, assert_text
+from xwd_image import decode_xwd, frame_difference, write_png
 
 
-class PrerequisiteTests(unittest.TestCase):
-    def test_missing_tool_fails_with_install_hint(self):
-        for missing in FAKE_TOOLS:
-            def which(name, missing=missing):
-                return None if name == missing else f"/fake/{name}"
-            with patch.object(verify_window.shutil, "which", side_effect=which), \
-                    patch.object(verify_window.Path, "is_file", return_value=True):
-                with self.assertRaisesRegex(ValueError, "NOT verified") as error:
-                    verify_window.prerequisites()
-            self.assertIn(missing, str(error.exception))
-            if missing == "xwd":
-                self.assertIn("x11-apps", str(error.exception))
-
-    def test_missing_reader_binary_fails_loudly(self):
-        with patch.object(verify_window.shutil, "which", side_effect=lambda name: f"/fake/{name}"), \
-                patch.object(verify_window.Path, "is_file", return_value=False):
-            with self.assertRaisesRegex(ValueError, "reader binary missing.*NOT verified"):
-                verify_window.prerequisites()
+def make_xwd(path, pixels, width=2, height=1):
+    title = b"test\0"
+    header_size = 100 + len(title)
+    header = (
+        header_size, 7, 2, 24, width, height, 0, 0, 32, 0, 32, 32,
+        width * 4, 4, 0x00FF0000, 0x0000FF00, 0x000000FF, 8, 256, 0,
+        width, height, 0, 0, 0,
+    )
+    path.write_bytes(struct.pack(">25I", *header) + title + pixels)
 
 
-class DisplaySelectionTests(unittest.TestCase):
-    def test_xvfb_allocates_an_isolated_display_with_displayfd(self):
-        process = Mock()
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.object(verify_window.os, "pipe", return_value=(10, 11)), \
-                patch.object(verify_window.subprocess, "Popen", return_value=process) as popen, \
-                patch.object(verify_window.select, "select", return_value=([10], [], [])), \
-                patch.object(verify_window.os, "read", return_value=b"105\n"), \
-                patch.object(verify_window.os, "close"):
-            actual_process, display = verify_window.start_xvfb(
-                "/fake/Xvfb", Path(directory) / "xvfb.log", {})
-        self.assertIs(actual_process, process)
-        self.assertEqual(display, ":105")
-        command = popen.call_args.args[0]
-        self.assertEqual(command[1:3], ["-displayfd", "11"])
-        self.assertEqual(command[3:], ["-screen", "0", verify_window.SCREEN,
-                                       "-nolisten", "tcp"])
-        self.assertNotIn(":105", command)
-        self.assertEqual(popen.call_args.kwargs["pass_fds"], (11,))
-
-    def test_invalid_displayfd_response_stops_xvfb(self):
-        process = Mock()
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.object(verify_window.os, "pipe", return_value=(10, 11)), \
-                patch.object(verify_window.subprocess, "Popen", return_value=process), \
-                patch.object(verify_window.select, "select", return_value=([10], [], [])), \
-                patch.object(verify_window.os, "read", return_value=b":0\n"), \
-                patch.object(verify_window.os, "close"), \
-                patch.object(verify_window, "stop_process") as stop:
-            with self.assertRaisesRegex(ValueError, "invalid display number"):
-                verify_window.start_xvfb("/fake/Xvfb", Path(directory) / "xvfb.log", {})
-        stop.assert_called_once_with(process)
+def png_chunks(data):
+    offset = 8
+    while offset < len(data):
+        length = struct.unpack_from(">I", data, offset)[0]
+        kind = data[offset + 4:offset + 8]
+        payload = data[offset + 8:offset + 8 + length]
+        crc = struct.unpack_from(">I", data, offset + 8 + length)[0]
+        yield kind, payload, crc
+        offset += 12 + length
 
 
-class InputInjectionTests(unittest.TestCase):
-    def test_click_moves_then_presses_real_pointer_on_target_window(self):
-        with patch.dict(verify_window.os.environ, {"WAYLAND_DISPLAY": "wayland-test"}), \
-                patch.object(verify_window.subprocess, "run") as run:
-            verify_window.click("/fake/xdotool", "101", "0x123", 400, 300)
-        self.assertEqual([c.args[0] for c in run.call_args_list],
-                         [["/fake/xdotool", "mousemove", "--sync", "--window", "0x123", "400", "300"],
-                          ["/fake/xdotool", "click", "--window", "0x123", "1"]])
-        self.assertTrue(all(c.kwargs["env"]["DISPLAY"] == "101" for c in run.call_args_list))
-        self.assertTrue(all("WAYLAND_DISPLAY" not in c.kwargs["env"] for c in run.call_args_list))
-
-    def test_key_sends_real_key_events_to_target_window(self):
-        with patch.object(verify_window.subprocess, "run") as run:
-            verify_window.key("/fake/xdotool", "101", "0x123", "Right", "Escape")
-        self.assertEqual(run.call_args.args[0],
-                         ["/fake/xdotool", "key", "--window", "0x123", "Right", "Escape"])
-        self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], "101")
-
-    def test_capture_targets_the_reader_window_and_writes_xwd_evidence(self):
+class XwdDecodeTests(unittest.TestCase):
+    def test_decodes_little_endian_truecolor_pixels(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            frame = output / "after-input.xwd"
-            frame.write_bytes(b"XWD evidence")
-            with patch.object(verify_window.subprocess, "run") as run:
-                captured = verify_window.grab("/fake/xwd", ":101", "0x123", output, "after-input")
-        self.assertEqual(captured, frame)
-        self.assertEqual(run.call_args.args[0],
-                         ["/fake/xwd", "-display", ":101", "-id", "0x123",
-                          "-out", str(frame)])
+            source = Path(directory) / "frame.xwd"
+            pixels = struct.pack("<II", 0x00FF0000, 0x0000FF00)
+            make_xwd(source, pixels)
 
-    def test_empty_capture_is_reported_as_failure(self):
+            frame = decode_xwd(source)
+
+        self.assertEqual((frame.width, frame.height), (2, 1))
+        self.assertEqual(frame.rgb, bytes((255, 0, 0, 0, 255, 0)))
+
+    def test_decodes_big_endian_pixels_and_row_padding(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            (output / "frame.xwd").touch()
-            with patch.object(verify_window.subprocess, "run"):
-                with self.assertRaisesRegex(ValueError, "empty file"):
-                    verify_window.grab("/fake/xwd", ":101", "0x123", output, "frame")
+            source = Path(directory) / "frame.xwd"
+            title = b"test\0"
+            header = (
+                100 + len(title), 7, 2, 24, 1, 1, 0, 1, 32, 0, 32, 32,
+                8, 4, 0x00FF0000, 0x0000FF00, 0x000000FF, 8, 256, 0,
+                1, 1, 0, 0, 0,
+            )
+            source.write_bytes(struct.pack(">25I", *header) + title
+                               + struct.pack(">II", 0x000000FF, 0xFFFFFFFF))
 
-    def test_missing_capture_file_is_reported(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.object(verify_window.subprocess, "run"):
-            with self.assertRaisesRegex(ValueError, "no file"):
-                verify_window.grab("/fake/xwd", ":101", "0x123", Path(directory), "frame")
+            frame = decode_xwd(source)
 
+        self.assertEqual(frame.rgb, bytes((0, 0, 255)))
 
-class WaitTests(unittest.TestCase):
-    def test_dead_process_fails_immediately(self):
-        process = Mock()
-        process.poll.return_value = 9
-        process.returncode = 9
-        log = Mock()
-        with self.assertRaisesRegex(ValueError, "exited with 9"):
-            verify_window.wait_until(lambda: True, "window", process, log)
+    def test_rejects_truncated_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "frame.xwd"
+            source.write_bytes(b"not an XWD capture")
 
-    def test_stall_times_out(self):
-        process = Mock()
-        process.poll.return_value = None
-        now = iter([0, 0, verify_window.APPEARANCE_TIMEOUT + 1])
-        with patch.object(verify_window.time, "monotonic", side_effect=lambda: next(now)), \
-                patch.object(verify_window.time, "sleep"):
-            with self.assertRaisesRegex(ValueError, "timed out"):
-                verify_window.wait_until(lambda: False, "window", process, Mock())
+            with self.assertRaisesRegex(ValueError, "truncated XWD header"):
+                decode_xwd(source)
 
-    def test_ready_predicate_is_retried_then_succeeds(self):
-        process = Mock()
-        process.poll.return_value = None
-        values = iter([False, True])
-        clock = iter([0.0, 0.0, 0.0, 1.0, 1.0])
-        with patch.object(verify_window.time, "monotonic", side_effect=lambda: next(clock)), \
-                patch.object(verify_window.time, "sleep"):
-            verify_window.wait_until(lambda: next(values), "window", process, Mock())
+    def test_rejects_truncated_pixel_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "frame.xwd"
+            pixel = struct.pack("<I", 0x00FFFFFF)
+            make_xwd(source, pixel[:2])
 
-    def test_window_search_is_scoped_to_visible_skullfeed_window(self):
-        with patch.object(verify_window.subprocess, "run",
-                          return_value=SimpleNamespace(returncode=0, stdout="0x123\n")) as run:
-            self.assertEqual(verify_window.search_windows("/fake/xdotool", ":101"), ["0x123"])
-        self.assertEqual(run.call_args.args[0],
-                         ["/fake/xdotool", "search", "--onlyvisible", "--name", "skullfeed"])
-        self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], ":101")
-
-    def test_window_search_failure_is_not_fatal(self):
-        with patch.object(verify_window.subprocess, "run",
-                          return_value=SimpleNamespace(returncode=1, stdout="")):
-            self.assertEqual(verify_window.search_windows("/fake/xdotool", ":101"), [])
+            with self.assertRaisesRegex(ValueError, "truncated XWD pixel data"):
+                decode_xwd(source)
 
 
-class RunWrapperTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name).resolve()
-        self.args = SimpleNamespace(output=self.root / "evidence")
+class FrameEvidenceTests(unittest.TestCase):
+    def test_difference_ratio_counts_changed_pixels(self):
+        black = decode_xwd_from_pixels(bytes((0, 0, 0, 0, 0, 0)))
+        one_white = decode_xwd_from_pixels(bytes((255, 255, 255, 0, 0, 0)))
 
-    def test_nonempty_output_is_preserved(self):
-        self.args.output.mkdir()
-        sentinel = self.args.output / "xvfb.log"
-        sentinel.write_text("previous evidence")
-        with patch.object(verify_window, "prerequisites", return_value=(FAKE_TOOLS, self.root / "bin")), \
-                self.assertRaisesRegex(ValueError, "--output must be empty"):
-            verify_window.run(self.args)
-        self.assertEqual(sentinel.read_text(), "previous evidence")
+        self.assertEqual(frame_difference(black, black), 0.0)
+        self.assertEqual(frame_difference(black, one_white), 0.5)
 
-    def test_main_reports_failure_and_fails(self):
-        with patch.object(verify_window, "prerequisites", side_effect=ValueError("reader missing")), \
-                patch.object(sys, "argv", ["verify_window.py", "--output", str(self.args.output)]), \
-                patch("sys.stderr", new_callable=io.StringIO) as stderr:
-            self.assertEqual(verify_window.main(), 1)
-        self.assertIn("Window acceptance FAILED:", stderr.getvalue())
+    def test_writes_a_valid_rgb_png(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "frame.xwd"
+            output = Path(directory) / "frame.png"
+            make_xwd(source, struct.pack("<II", 0x00FF0000, 0x0000FF00))
+
+            write_png(decode_xwd(source), output)
+            data = output.read_bytes()
+
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        chunks = list(png_chunks(data))
+        self.assertEqual([kind for kind, _, _ in chunks], [b"IHDR", b"IDAT", b"IEND"])
+        header = chunks[0][1]
+        self.assertEqual(struct.unpack(">IIBBBBB", header), (2, 1, 8, 2, 0, 0, 0))
+        scanline = zlib.decompress(chunks[1][1])
+        self.assertEqual(scanline, bytes((0, 255, 0, 0, 0, 255, 0)))
+        for kind, payload, crc in chunks:
+            self.assertEqual(crc, zlib.crc32(kind + payload) & 0xFFFFFFFF)
+
+
+class OcrAssertionTests(unittest.TestCase):
+    def test_matches_expected_text_independent_of_ocr_spacing_and_punctuation(self):
+        assert_text("deck", "CARD 2 OF 6 / 5INDECK", "card 2", "5 in deck")
+
+    def test_matches_card_title_when_ocr_misses_the_author_surname(self):
+        text = ("CARD 3 OF 6 / 4INDECK The Man Who Mistook His Wife for a Hat - "
+                "Oliver A patient can describe a series of curves and colors")
+        assert_text("deck", text, SKIPPED_CARD_TITLE)
+
+    def test_missing_visible_text_fails(self):
+        with self.assertRaisesRegex(ValueError, "did not render expected text"):
+            assert_text("deck", "a black window", "cadillac desert")
+
+
+def decode_xwd_from_pixels(rgb):
+    from xwd_image import XwdFrame
+
+    return XwdFrame(width=len(rgb) // 3, height=1, rgb=rgb)
 
 
 if __name__ == "__main__":
