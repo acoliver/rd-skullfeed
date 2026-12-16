@@ -29,6 +29,8 @@ const BONE: [f32; 4] = [0.96, 0.94, 0.87, 1.0];
 const MUTED: [f32; 4] = [0.70, 0.70, 0.68, 1.0];
 const YELLOW: [f32; 4] = [0.97, 0.90, 0.20, 1.0];
 const SURFACE: [f32; 4] = [0.12, 0.13, 0.14, 1.0];
+const BUTTON_SURFACE: [f32; 4] = [0.18, 0.19, 0.20, 1.0];
+const COMPACT_WIDTH: u32 = 800;
 const UNSUPPORTED_IMPORTED_CONTENT: &str =
     "UNSUPPORTED IMPORTED CONTENT\nThis reader cannot display one or more glyphs.";
 
@@ -97,6 +99,11 @@ struct Reader {
     entry_id: Option<String>,
     show_more: bool,
     size: [u32; 2],
+    compact_layout: bool,
+    panel_rect: ComponentHandle,
+    panel_renderer: ComponentHandle,
+    deck_hit_area: Option<ObjectHandle>,
+    layout_size: [u32; 2],
     last_pointer: Option<[f64; 2]>,
     pointer_start: Option<[f64; 2]>,
     cancelled_pointer: bool,
@@ -104,6 +111,8 @@ struct Reader {
     button_objects: HashMap<&'static str, ObjectHandle>,
     labels: HashMap<&'static str, ComponentHandle>,
     label_cache: HashMap<&'static str, String>,
+    widget_objects: HashMap<&'static str, ObjectHandle>,
+    widget_placements: HashMap<&'static str, WidgetPlacement>,
     rows: Vec<CollectionRow>,
     groups: [ObjectHandle; 3],
 }
@@ -121,7 +130,7 @@ impl Reader {
         let fonts = Arc::new(font_book);
         let router = UiRouter::with_fonts(fonts.clone());
         let root = create_root(&mut world)?;
-        let _panel = create_panel(&mut world, root)?;
+        let (_panel, panel_rect, panel_renderer) = create_panel(&mut world, root)?;
         let deck_group = create_group(&mut world, root)?;
         let collection_group = create_group(&mut world, root)?;
         let reader_group = create_group(&mut world, root)?;
@@ -138,6 +147,11 @@ impl Reader {
             entry_id: None,
             show_more: false,
             size: WINDOW_SIZE,
+            compact_layout: false,
+            panel_rect,
+            panel_renderer,
+            deck_hit_area: None,
+            layout_size: WINDOW_SIZE,
             last_pointer: None,
             pointer_start: None,
             cancelled_pointer: false,
@@ -145,6 +159,8 @@ impl Reader {
             button_objects: HashMap::new(),
             labels: HashMap::new(),
             label_cache: HashMap::new(),
+            widget_objects: HashMap::new(),
+            widget_placements: HashMap::new(),
             rows: Vec::new(),
             groups,
         };
@@ -251,7 +267,8 @@ impl Reader {
         bold: FontId,
         serif: FontId,
     ) -> Result<(), Box<dyn Error>> {
-        self.add_hit_area(group, 0.30, 0.95, 0.54, 500.0, Command::OpenCurrent)?;
+        self.deck_hit_area =
+            Some(self.add_hit_area(group, 0.30, 0.95, 0.54, 500.0, Command::OpenCurrent)?);
         self.add_text(
             group,
             "DECK_EYEBROW",
@@ -467,6 +484,8 @@ impl Reader {
             .insert(object, UiSemantics::label(text));
         self.labels.insert(key, handle);
         self.label_cache.insert(key, text.to_owned());
+        self.widget_objects.insert(key, object);
+        self.widget_placements.insert(key, placement);
         Ok(object)
     }
 
@@ -496,6 +515,8 @@ impl Reader {
         );
         self.commands.insert(object, command);
         self.button_objects.insert(key, object);
+        self.widget_objects.insert(key, object);
+        self.widget_placements.insert(key, placement);
         let handle = text_handle(&self.world, object)?;
         self.labels.insert(key, handle);
         self.label_cache.insert(key, label.to_owned());
@@ -576,6 +597,306 @@ impl Reader {
             .map_err(|error| error.to_string())
     }
 
+    fn apply_layout_mode(&mut self) -> Result<(), String> {
+        if self.size.contains(&0) {
+            return Ok(());
+        }
+        let compact = self.size[0] < COMPACT_WIDTH || self.size[0] < self.size[1];
+        if compact == self.compact_layout {
+            if compact && self.size != self.layout_size {
+                self.apply_compact_layout()?;
+            }
+            self.layout_size = self.size;
+            return Ok(());
+        }
+        if compact {
+            self.apply_compact_layout()?;
+        } else {
+            self.restore_desktop_layout()?;
+        }
+        self.compact_layout = compact;
+        self.layout_size = self.size;
+        Ok(())
+    }
+
+    fn apply_compact_layout(&mut self) -> Result<(), String> {
+        for key in ["TAGLINE", "EDITION", "STATUS"] {
+            self.set_widget_active(key, false)?;
+        }
+
+        let placements = [
+            ("SKULLFEED", WidgetPlacement::new(0.04, 0.96, 0.96, 38.0)),
+            ("DECK", WidgetPlacement::new(0.04, 0.25, 0.90, 42.0)),
+            ("LIBRARY", WidgetPlacement::new(0.27, 0.48, 0.90, 42.0)),
+            ("HISTORY", WidgetPlacement::new(0.50, 0.71, 0.90, 42.0)),
+            ("UNDO", WidgetPlacement::new(0.73, 0.96, 0.90, 42.0)),
+            ("DECK_EYEBROW", WidgetPlacement::new(0.05, 0.95, 0.84, 30.0)),
+            ("DECK_TITLE", WidgetPlacement::new(0.05, 0.95, 0.75, 96.0)),
+            (
+                "DECK_SUMMARY",
+                WidgetPlacement::new(0.06, 0.94, 0.59, 200.0),
+            ),
+            ("DECK_MORE", WidgetPlacement::new(0.06, 0.94, 0.42, 120.0)),
+            ("OPEN", WidgetPlacement::new(0.05, 0.95, 0.30, 46.0)),
+            ("SKIP", WidgetPlacement::new(0.05, 0.95, 0.235, 46.0)),
+            ("SAVE", WidgetPlacement::new(0.05, 0.95, 0.17, 46.0)),
+            ("MORE", WidgetPlacement::new(0.05, 0.95, 0.105, 46.0)),
+            (
+                "COLLECTION_TITLE",
+                WidgetPlacement::new(0.05, 0.95, 0.82, 54.0),
+            ),
+            (
+                "COLLECTION_STATUS",
+                WidgetPlacement::new(0.05, 0.95, 0.76, 34.0),
+            ),
+            (
+                "COLLECTION_EMPTY",
+                WidgetPlacement::new(0.06, 0.94, 0.49, 90.0),
+            ),
+            (
+                "READER_EYEBROW",
+                WidgetPlacement::new(0.05, 0.95, 0.85, 30.0),
+            ),
+            ("READER_TITLE", WidgetPlacement::new(0.05, 0.95, 0.76, 82.0)),
+            (
+                "READER_CONTENT",
+                WidgetPlacement::new(0.06, 0.94, 0.52, 300.0),
+            ),
+            ("READER_BACK", WidgetPlacement::new(0.05, 0.95, 0.27, 44.0)),
+            ("READER_MORE", WidgetPlacement::new(0.05, 0.95, 0.205, 44.0)),
+            ("READER_SAVE", WidgetPlacement::new(0.05, 0.95, 0.14, 44.0)),
+            ("READER_READ", WidgetPlacement::new(0.05, 0.95, 0.075, 44.0)),
+        ];
+        let height = UVec2::from(self.size).as_vec2().y;
+        for (key, mut placement) in placements {
+            // Leave space for Android system bars on edge-to-edge surfaces.
+            placement.y = 0.092 + placement.y * 0.846;
+            placement.height *= (height / 960.0).min(1.0);
+            self.set_widget_placement(key, placement, true)?;
+        }
+
+        let hit_area = self
+            .deck_hit_area
+            .ok_or_else(|| "deck hit area is missing".to_owned())?;
+        self.set_object_placement(
+            hit_area,
+            WidgetPlacement::new(0.04, 0.96, 0.59, height * 0.41),
+        )?;
+        let row_objects: Vec<_> = self.rows.iter().map(|row| row.object).collect();
+        for (index, object) in (0_u16..).zip(row_objects) {
+            let placement = WidgetPlacement::new(0.05, 0.95, 0.66 - f32::from(index) * 0.095, 54.0);
+            self.set_object_placement(object, placement)?;
+            let width = UVec2::from(self.size).as_vec2().x * (placement.right - placement.left);
+            self.set_button_geometry(object, width, placement.height)?;
+        }
+        self.set_text_font_size("SKULLFEED", 28.0)?;
+        for (key, size) in [
+            ("DECK_TITLE", 28.0),
+            ("DECK_SUMMARY", 19.0),
+            ("DECK_MORE", 15.0),
+            ("COLLECTION_TITLE", 26.0),
+            ("COLLECTION_STATUS", 13.0),
+            ("COLLECTION_EMPTY", 16.0),
+            ("READER_TITLE", 28.0),
+            ("READER_CONTENT", 17.0),
+        ] {
+            self.set_text_font_size(key, size)?;
+        }
+        self.set_panel_layout(true)
+    }
+
+    fn restore_desktop_layout(&mut self) -> Result<(), String> {
+        for key in ["TAGLINE", "EDITION", "STATUS"] {
+            self.set_widget_active(key, true)?;
+        }
+        let placements: Vec<_> = self
+            .widget_placements
+            .iter()
+            .map(|(key, placement)| (*key, *placement))
+            .collect();
+        for (key, placement) in placements {
+            self.set_widget_placement(key, placement, false)?;
+        }
+        let hit_area = self
+            .deck_hit_area
+            .ok_or_else(|| "deck hit area is missing".to_owned())?;
+        self.set_object_placement(hit_area, WidgetPlacement::new(0.30, 0.95, 0.54, 500.0))?;
+        let row_objects: Vec<_> = self.rows.iter().map(|row| row.object).collect();
+        for (index, object) in (0_u16..).zip(row_objects) {
+            let placement = WidgetPlacement::new(0.33, 0.93, 0.67 - f32::from(index) * 0.085, 58.0);
+            self.set_object_placement(object, placement)?;
+            self.set_button_geometry(object, 220.0, placement.height)?;
+        }
+        for (key, size) in [
+            ("SKULLFEED", 32.0),
+            ("DECK_TITLE", 34.0),
+            ("DECK_SUMMARY", 21.0),
+            ("DECK_MORE", 16.0),
+            ("COLLECTION_TITLE", 30.0),
+            ("COLLECTION_STATUS", 15.0),
+            ("COLLECTION_EMPTY", 17.0),
+            ("READER_TITLE", 32.0),
+            ("READER_CONTENT", 19.0),
+        ] {
+            self.set_text_font_size(key, size)?;
+        }
+        self.set_panel_layout(false)
+    }
+
+    fn set_widget_active(&mut self, key: &'static str, active: bool) -> Result<(), String> {
+        let object = self
+            .widget_objects
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("missing widget {key}"))?;
+        self.world
+            .set_active(object, active)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_widget_placement(
+        &mut self,
+        key: &'static str,
+        placement: WidgetPlacement,
+        compact: bool,
+    ) -> Result<(), String> {
+        let object = self
+            .widget_objects
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("missing widget {key}"))?;
+        self.set_object_placement(object, placement)?;
+        if self.button_objects.contains_key(key) {
+            let width = if compact {
+                UVec2::from(self.size).as_vec2().x * (placement.right - placement.left)
+            } else {
+                220.0
+            };
+            self.set_button_geometry(object, width, placement.height)?;
+        }
+        Ok(())
+    }
+
+    fn set_object_placement(
+        &mut self,
+        object: ObjectHandle,
+        placement: WidgetPlacement,
+    ) -> Result<(), String> {
+        let handle = self
+            .world
+            .published_components()
+            .find(|component| {
+                component.object == object
+                    && matches!(component.desc, ComponentDesc::RectTransform(_))
+            })
+            .map(|component| component.handle)
+            .ok_or_else(|| "widget lost its rectangle transform".to_owned())?;
+        let component = self
+            .world
+            .component(handle)
+            .map_err(|error| error.to_string())?;
+        let ComponentDesc::RectTransform(mut rect) = component.desc.clone() else {
+            return Err("widget rectangle transform changed type".into());
+        };
+        rect.anchor_min = Vec2::new(placement.left, placement.y);
+        rect.anchor_max = Vec2::new(placement.right, placement.y);
+        rect.size_delta = Vec2::new(0.0, placement.height);
+        rect.anchored_position = Vec2::ZERO;
+        self.world
+            .set_component(handle, ComponentDesc::RectTransform(rect))
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_button_geometry(
+        &mut self,
+        object: ObjectHandle,
+        width: f32,
+        height: f32,
+    ) -> Result<(), String> {
+        let (handle, mut renderer) = self
+            .world
+            .published_components()
+            .find_map(|component| match &component.desc {
+                ComponentDesc::CanvasRenderer(renderer) if component.object == object => {
+                    Some((component.handle, renderer.clone()))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| "button lost its background renderer".to_owned())?;
+        let geometry = panel_geometry(Vec2::new(width, height), BUTTON_SURFACE)
+            .map_err(|error| error.to_string())?;
+        renderer.geometry = Some(Arc::new(geometry));
+        self.world
+            .set_component(handle, ComponentDesc::CanvasRenderer(renderer))
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_text_font_size(&mut self, key: &'static str, size: f32) -> Result<(), String> {
+        let handle = self
+            .labels
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("missing text widget {key}"))?;
+        let component = self
+            .world
+            .component(handle)
+            .map_err(|error| error.to_string())?;
+        let ComponentDesc::Text(mut run) = component.desc.clone() else {
+            return Err("reader label lost its text component".into());
+        };
+        if (run.font_size - size).abs() < f32::EPSILON {
+            return Ok(());
+        }
+        run.font_size = size;
+        self.world
+            .set_component(handle, ComponentDesc::Text(run))
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_panel_layout(&mut self, compact: bool) -> Result<(), String> {
+        let rect = if compact {
+            RectTransform {
+                anchor_min: Vec2::new(0.025, 0.025),
+                anchor_max: Vec2::new(0.975, 0.875),
+                pivot: Vec2::splat(0.5),
+                size_delta: Vec2::ZERO,
+                anchored_position: Vec2::ZERO,
+            }
+        } else {
+            RectTransform {
+                anchor_min: Vec2::new(0.63, 0.52),
+                anchor_max: Vec2::new(0.63, 0.52),
+                pivot: Vec2::splat(0.5),
+                size_delta: Vec2::new(870.0, 690.0),
+                anchored_position: Vec2::ZERO,
+            }
+        };
+        self.world
+            .set_component(self.panel_rect, ComponentDesc::RectTransform(rect))
+            .map_err(|error| error.to_string())?;
+        let size = if compact {
+            Vec2::new(
+                UVec2::from(self.size).as_vec2().x * 0.95,
+                UVec2::from(self.size).as_vec2().y * 0.85,
+            )
+        } else {
+            Vec2::new(870.0, 690.0)
+        };
+        let geometry = panel_geometry(size, SURFACE).map_err(|error| error.to_string())?;
+        let component = self
+            .world
+            .component(self.panel_renderer)
+            .map_err(|error| error.to_string())?;
+        let ComponentDesc::CanvasRenderer(mut renderer) = component.desc.clone() else {
+            return Err("reader panel lost its background renderer".into());
+        };
+        renderer.geometry = Some(Arc::new(geometry));
+        self.world
+            .set_component(self.panel_renderer, ComponentDesc::CanvasRenderer(renderer))
+            .map_err(|error| error.to_string())
+    }
+
     fn refresh(&mut self) -> Result<(), String> {
         let entries = self.store.entries().map_err(|error| error.to_string())?;
         self.refresh_deck(&entries)?;
@@ -599,7 +920,7 @@ impl Reader {
             self.set_label("DECK_TITLE", &title)?;
             let summary = display_imported_text(&self.fonts, self.serif_font, &entry.summary)?;
             self.set_label("DECK_SUMMARY", &summary)?;
-            let heading = entry.more.lines().next().unwrap_or("A deeper section");
+            let heading = plain_heading(entry.more.lines().next().unwrap_or("A deeper section"));
             let heading = display_imported_text(&self.fonts, self.sans_font, heading)?;
             if heading == UNSUPPORTED_IMPORTED_CONTENT {
                 self.set_label("DECK_MORE", &heading)?;
@@ -643,7 +964,8 @@ impl Reader {
             } else {
                 &entry.summary
             };
-            let content = display_imported_text(&self.fonts, self.serif_font, content)?;
+            let content = plain_markdown_headings(content);
+            let content = display_imported_text(&self.fonts, self.serif_font, &content)?;
             self.set_label("READER_CONTENT", &content)?;
             self.set_button_label(
                 "READER_SAVE",
@@ -721,9 +1043,6 @@ impl Reader {
                 self.set_dynamic_text(text, &format!("{title}{state}"))?;
                 self.commands
                     .insert(object, Command::OpenEntry(entry.id.clone()));
-                self.router
-                    .semantics
-                    .insert(object, UiSemantics::label(&title));
             } else {
                 self.world
                     .set_active(object, false)
@@ -760,10 +1079,15 @@ impl Reader {
         if run.text == value {
             return Ok(());
         }
+        let object = component.object;
         value.clone_into(&mut run.text);
         self.world
             .set_component(handle, ComponentDesc::Text(run))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.router
+            .semantics
+            .insert(object, UiSemantics::label(value));
+        Ok(())
     }
 
     fn set_button_label(&mut self, key: &'static str, label: &str) -> Result<(), String> {
@@ -1081,10 +1405,11 @@ impl Reader {
 
     fn publish(&mut self, host: &mut RetainedHost) -> Result<(), String> {
         self.size = host.size();
-        self.refresh()?;
         if self.size.contains(&0) {
             return Ok(());
         }
+        self.apply_layout_mode()?;
+        self.refresh()?;
         let layout = self.layout()?;
         host.set_accessibility(
             self.router
@@ -1121,7 +1446,12 @@ impl RetainedDriver for Reader {
                     .map_err(|error| error.to_string())?;
                 self.handle_response(response.actions, host)?;
             }
-            RetainedEvent::Input(RetainedInput::Resized(size)) => self.size = *size,
+            RetainedEvent::Input(RetainedInput::Resized(size)) => {
+                self.size = *size;
+                if !size.contains(&0) {
+                    self.apply_layout_mode()?;
+                }
+            }
             RetainedEvent::Input(
                 RetainedInput::PointerCancelled | RetainedInput::Focused(false),
             ) => {
@@ -1251,7 +1581,7 @@ fn create_group(world: &mut World, root: ObjectHandle) -> Result<ObjectHandle, B
 fn create_panel(
     world: &mut World,
     parent: ObjectHandle,
-) -> Result<(ObjectHandle, ComponentHandle), Box<dyn Error>> {
+) -> Result<(ObjectHandle, ComponentHandle, ComponentHandle), Box<dyn Error>> {
     let object = world.create_object(ObjectDesc::default())?;
     let size = Vec2::new(870.0, 690.0);
     let rect = RectTransform {
@@ -1261,7 +1591,7 @@ fn create_panel(
         size_delta: size,
         anchored_position: Vec2::ZERO,
     };
-    world.add_component(object, ComponentDesc::RectTransform(rect))?;
+    let rect = world.add_component(object, ComponentDesc::RectTransform(rect))?;
     world.set_parent(object, Some(parent), ParentSpace::KeepLocal)?;
     let geometry = panel_geometry(size, SURFACE)?;
     let renderer = world.add_component(
@@ -1271,7 +1601,7 @@ fn create_panel(
             ..CanvasRenderer::default()
         }),
     )?;
-    Ok((object, renderer))
+    Ok((object, rect, renderer))
 }
 
 fn fill_rect() -> RectTransform {
@@ -1353,7 +1683,7 @@ fn add_button_widget(
         placement.height,
     )?;
     let size = Vec2::new(220.0, placement.height);
-    let geometry = panel_geometry(size, [0.18, 0.19, 0.20, 1.0])?;
+    let geometry = panel_geometry(size, BUTTON_SURFACE)?;
     world.add_component(
         object,
         ComponentDesc::CanvasRenderer(CanvasRenderer {
@@ -1374,6 +1704,37 @@ fn add_button_widget(
         }),
     )?;
     Ok(object)
+}
+
+fn plain_heading(line: &str) -> &str {
+    let heading = line.trim_start();
+    let marker_count = heading
+        .chars()
+        .take_while(|character| *character == '#')
+        .count();
+    if (1..=6).contains(&marker_count)
+        && heading
+            .as_bytes()
+            .get(marker_count)
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        heading[marker_count..].trim_start()
+    } else {
+        line
+    }
+}
+
+fn plain_markdown_headings(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some(content) = line.strip_suffix('\n') {
+            plain.push_str(plain_heading(content));
+            plain.push('\n');
+        } else {
+            plain.push_str(plain_heading(line));
+        }
+    }
+    plain
 }
 
 fn display_imported_text(fonts: &FontBook, font: FontId, text: &str) -> Result<String, String> {
@@ -1481,8 +1842,8 @@ fn store_at(directory: &Path) -> Result<Store, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_imported_text, swipe_command, swipe_threshold_crossed, Command, FontBook,
-        PointerButton, PointerEvent, Reader, Store, UiAction, UiLimits, Vec2,
+        display_imported_text, plain_heading, swipe_command, swipe_threshold_crossed, Command,
+        FontBook, PointerButton, PointerEvent, Reader, Store, UiAction, UiLimits, Vec2,
         UNSUPPORTED_IMPORTED_CONTENT,
     };
     use std::{
@@ -1532,6 +1893,85 @@ mod tests {
             "An imported summary with an unsupported glyph 🦴."
         );
         Ok(())
+    }
+
+    #[test]
+    fn dynamic_labels_follow_visible_text() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store
+            .import(include_bytes!("../../dev-docs/sample-edition.md"))
+            .unwrap();
+        let mut reader = Reader::new(store).unwrap();
+        reader.refresh().unwrap();
+        let title = reader
+            .world
+            .component(reader.labels["DECK_TITLE"])
+            .unwrap()
+            .object;
+        assert_eq!(
+            reader.router.semantics[&title].label.as_deref(),
+            Some("Cadillac Desert - Marc Reisner (1986)")
+        );
+        reader
+            .set_button_label("READER_SAVE", "[ UNSAVE ]")
+            .unwrap();
+        let button = reader.button_object("READER_SAVE").unwrap();
+        assert_eq!(
+            reader.router.semantics[&button].label.as_deref(),
+            Some("[ UNSAVE ]")
+        );
+    }
+
+    #[test]
+    fn compact_layout_reflows_deck_actions_to_full_width() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store
+            .import(include_bytes!("../../dev-docs/sample-edition.md"))
+            .unwrap();
+        let mut reader = Reader::new(store).unwrap();
+        reader.size = [540, 960];
+        reader.apply_layout_mode().unwrap();
+
+        let layout = reader.layout().unwrap();
+        for key in ["OPEN", "SKIP", "SAVE", "MORE"] {
+            let object = reader.button_object(key).unwrap();
+            let rect = layout
+                .rect(object)
+                .expect("deck action has a resolved rectangle");
+            assert!(
+                rect.size.x >= 480.0,
+                "{key} should use the compact content width"
+            );
+        }
+        let title = reader
+            .world
+            .component(reader.labels["DECK_TITLE"])
+            .unwrap()
+            .object;
+        assert!(layout.rect(title).unwrap().size.x >= 480.0);
+    }
+
+    #[test]
+    fn compact_layout_restores_desktop_placements_after_resize() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store
+            .import(include_bytes!("../../dev-docs/sample-edition.md"))
+            .unwrap();
+        let mut reader = Reader::new(store).unwrap();
+        reader.size = [540, 960];
+        reader.apply_layout_mode().unwrap();
+        reader.size = [1400, 900];
+        reader.apply_layout_mode().unwrap();
+
+        let layout = reader.layout().unwrap();
+        let open = reader.button_object("OPEN").unwrap();
+        assert!(layout.rect(open).unwrap().size.x < 300.0);
+    }
+
+    #[test]
+    fn plain_heading_removes_markdown_heading_prefix() {
+        assert_eq!(plain_heading("### A deeper section"), "A deeper section");
+        assert_eq!(plain_heading("No heading marker"), "No heading marker");
     }
 
     #[test]
