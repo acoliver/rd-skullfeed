@@ -1,4 +1,7 @@
-use crate::{Action, StoreError, SyncBatch, SyncEvent, SyncEventKind, SyncReadSource, SyncState};
+use crate::{
+    Action, EventKind, PendingSyncEvent, StoreError, SyncBatch, SyncEvent, SyncEventKind,
+    SyncReadSource, SyncState,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 
@@ -42,6 +45,274 @@ pub(crate) fn migrate(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         PRAGMA user_version = 3;",
     )?;
     Ok(())
+}
+
+pub(crate) fn migrate_outbox(transaction: &Transaction<'_>) -> Result<(), StoreError> {
+    transaction.execute_batch(
+        "ALTER TABLE sync_metadata ADD COLUMN device_id TEXT;
+         UPDATE sync_metadata
+         SET device_id = (
+             SELECT lower(substr(value, 1, 8) || '-' || substr(value, 9, 4) || '-4' ||
+                          substr(value, 14, 3) || '-' ||
+                          substr('89AB', (instr('0123456789ABCDEF', substr(value, 17, 1)) - 1) % 4 + 1, 1) ||
+                          substr(value, 18, 3) || '-' || substr(value, 21, 12))
+             FROM (SELECT hex(randomblob(16)) AS value)
+         )
+         WHERE singleton = 1;
+         CREATE TABLE local_sync_outbox (
+             local_event_id TEXT PRIMARY KEY REFERENCES events(event_id),
+             wire_event_id TEXT NOT NULL UNIQUE REFERENCES sync_events(event_id),
+             sequence INTEGER NOT NULL UNIQUE CHECK(sequence > 0),
+             base_cursor INTEGER NOT NULL CHECK(base_cursor >= 0),
+             acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0, 1))
+         );
+         CREATE INDEX local_sync_outbox_pending
+             ON local_sync_outbox(acknowledged, sequence);
+         PRAGMA user_version = 4;",
+    )?;
+
+    load_state(transaction)?;
+    let local_events = {
+        let mut statement = transaction.prepare(
+            "SELECT event_id, sequence, entry_id, revision, kind, action, target_event_id
+             FROM events ORDER BY sequence",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let mut wire_ids = HashMap::<String, String>::new();
+    let mut previous_local_wire_id = None;
+    for (local_id, sequence, entry_id, revision, kind, action, target_event_id) in local_events {
+        let wire_id = unique_wire_id(transaction)?;
+        let event_kind = match kind.as_str() {
+            "action" => {
+                SyncEventKind::Action(Action::from_str(action.as_deref().ok_or_else(|| {
+                    StoreError::CorruptDatabase(format!("event {local_id} has no action"))
+                })?)?)
+            }
+            "undo" => {
+                let target = target_event_id.ok_or_else(|| {
+                    StoreError::CorruptDatabase(format!("undo event {local_id} has no target"))
+                })?;
+                let target_wire_id = wire_ids.get(&target).ok_or_else(|| {
+                    StoreError::CorruptDatabase(format!(
+                        "undo event {local_id} targets an unavailable local event"
+                    ))
+                })?;
+                SyncEventKind::Undo {
+                    target_event_id: target_wire_id.clone(),
+                }
+            }
+            other => {
+                return Err(StoreError::CorruptDatabase(format!(
+                    "event {local_id} has unknown kind {other}"
+                )))
+            }
+        };
+        // Legacy records have no observation timestamps, so only infer their local order.
+        let event = SyncEvent {
+            id: wire_id.clone(),
+            entry_id,
+            revision,
+            causal_parents: previous_local_wire_id.iter().cloned().collect(),
+            kind: event_kind,
+        };
+        persist_event(transaction, &event)?;
+        persist_event_parents(transaction, &event)?;
+        transaction.execute(
+            "INSERT INTO local_sync_outbox
+                (local_event_id, wire_event_id, sequence, base_cursor, acknowledged)
+             VALUES (?1, ?2, ?3, 0, 0)",
+            params![local_id, wire_id, sequence],
+        )?;
+        wire_ids.insert(local_id, wire_id.clone());
+        previous_local_wire_id = Some(wire_id);
+    }
+    Ok(())
+}
+
+pub(crate) fn record_local_event(
+    transaction: &Transaction<'_>,
+    local_event_id: &str,
+    sequence: i64,
+    entry_id: &str,
+    revision: i64,
+    local_kind: &EventKind,
+) -> Result<(), StoreError> {
+    let state = load_state(transaction)?;
+    let causal_parents = observed_heads(&state);
+    let kind = match local_kind {
+        EventKind::Action(action) => SyncEventKind::Action(*action),
+        EventKind::Undo { target_event_id } => {
+            let target_wire_id = transaction
+                .query_row(
+                    "SELECT wire_event_id FROM local_sync_outbox WHERE local_event_id = ?1",
+                    [target_event_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StoreError::CorruptDatabase(format!(
+                        "local undo target {target_event_id} has no sync event mapping"
+                    ))
+                })?;
+            SyncEventKind::Undo {
+                target_event_id: target_wire_id,
+            }
+        }
+    };
+    let event = SyncEvent {
+        id: unique_wire_id(transaction)?,
+        entry_id: entry_id.to_owned(),
+        revision,
+        causal_parents,
+        kind,
+    };
+    state
+        .reconcile_batch(&SyncBatch {
+            from_cursor: state.cursor(),
+            next_cursor: state.cursor(),
+            events: vec![event.clone()],
+        })
+        .map_err(StoreError::Sync)?;
+
+    let base_cursor = i64::try_from(state.cursor())
+        .map_err(|_| StoreError::SyncCursorOutOfRange(state.cursor()))?;
+    persist_event(transaction, &event)?;
+    persist_event_parents(transaction, &event)?;
+    transaction.execute(
+        "INSERT INTO local_sync_outbox
+            (local_event_id, wire_event_id, sequence, base_cursor, acknowledged)
+         VALUES (?1, ?2, ?3, ?4, 0)",
+        params![local_event_id, event.id, sequence, base_cursor],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn pending_events(connection: &Connection) -> Result<Vec<PendingSyncEvent>, StoreError> {
+    let device_id: String = connection
+        .query_row(
+            "SELECT device_id FROM sync_metadata WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::CorruptDatabase("sync device ID is missing".to_owned()))?;
+    if device_id.is_empty() {
+        return Err(StoreError::CorruptDatabase(
+            "sync device ID is empty".to_owned(),
+        ));
+    }
+
+    let state = load_state(connection)?;
+    let events_by_id = state
+        .events()
+        .map(|event| (event.id.as_str(), event))
+        .collect::<HashMap<_, _>>();
+    let pending_rows = {
+        let mut statement = connection.prepare(
+            "SELECT wire_event_id, sequence, base_cursor
+             FROM local_sync_outbox
+             WHERE acknowledged = 0
+             ORDER BY sequence",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    pending_rows
+        .into_iter()
+        .map(|(wire_id, sequence, stored_base_cursor)| {
+            let base_cursor = u64::try_from(stored_base_cursor).map_err(|_| {
+                StoreError::CorruptDatabase(format!(
+                    "outbox base cursor {stored_base_cursor} is negative"
+                ))
+            })?;
+            let event = events_by_id.get(wire_id.as_str()).ok_or_else(|| {
+                StoreError::CorruptDatabase(format!(
+                    "outbox event {wire_id} is missing from sync history"
+                ))
+            })?;
+            Ok(PendingSyncEvent {
+                device_id: device_id.clone(),
+                sequence,
+                base_cursor,
+                event: (*event).clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn acknowledge(
+    connection: &mut Connection,
+    wire_event_id: &str,
+) -> Result<(), StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE local_sync_outbox SET acknowledged = 1 WHERE wire_event_id = ?1",
+        [wire_event_id],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn observed_heads(state: &SyncState) -> Vec<String> {
+    let events = state.events().collect::<Vec<_>>();
+    let parents = events
+        .iter()
+        .flat_map(|event| event.causal_parents.iter().map(String::as_str))
+        .collect::<HashSet<_>>();
+    events
+        .into_iter()
+        .filter(|event| !parents.contains(event.id.as_str()))
+        .map(|event| event.id.clone())
+        .collect()
+}
+
+fn unique_wire_id(connection: &Connection) -> Result<String, StoreError> {
+    for _ in 0..8 {
+        let candidate: String = connection.query_row(
+            "SELECT lower(substr(value, 1, 8) || '-' || substr(value, 9, 4) || '-4' ||
+                           substr(value, 14, 3) || '-' ||
+                           substr('89AB', (instr('0123456789ABCDEF', substr(value, 17, 1)) - 1) % 4 + 1, 1) ||
+                           substr(value, 18, 3) || '-' || substr(value, 21, 12))
+             FROM (SELECT hex(randomblob(16)) AS value)",
+            [],
+            |row| row.get(0),
+        )?;
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_events WHERE event_id = ?1)",
+            [&candidate],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(candidate);
+        }
+    }
+    Err(StoreError::CorruptDatabase(
+        "could not allocate a unique sync event ID".to_owned(),
+    ))
 }
 
 pub(crate) fn reconcile(
