@@ -1,11 +1,13 @@
 use reader_core::{
     Action, PendingSyncEvent, ReadingPosition, ReadingPositionLookup, Store, StoreError, SyncBatch,
-    SyncError, SyncEvent, SyncEventKind, SyncReadSource, SyncState,
+    SyncError, SyncEvent, SyncEventKind, SyncLimits, SyncReadSource, SyncRequest, SyncResponse,
+    SyncRunError, SyncState, SyncTransport,
 };
 use rusqlite::Connection;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 const EDITION: &str = include_str!("../../dev-docs/sample-edition.md");
@@ -435,7 +437,8 @@ fn schema_v1_and_v2_migrations_preserve_existing_store_data() {
         let legacy = Connection::open(db.path()).expect("open legacy database");
         legacy
             .execute_batch(
-                "DROP TABLE local_sync_outbox;
+                "DROP TABLE research_jobs;
+                 DROP TABLE local_sync_outbox;
                  ALTER TABLE sync_metadata DROP COLUMN device_id;
                  DROP TABLE sync_event_parents;
                  DROP TABLE sync_events;
@@ -668,7 +671,8 @@ fn schema_v3_migration_backfills_local_actions_without_uploading_inbound_events(
     let legacy = Connection::open(db.path()).expect("open v3 database");
     legacy
         .execute_batch(
-            "DROP TABLE local_sync_outbox;
+            "DROP TABLE research_jobs;
+             DROP TABLE local_sync_outbox;
              DELETE FROM sync_event_parents;
              DELETE FROM sync_events WHERE event_id <> 'inbound-v3';
              ALTER TABLE sync_metadata DROP COLUMN device_id;
@@ -831,4 +835,420 @@ fn independent_stores_converge_after_reversed_delivery_lost_ack_and_targeted_und
         .find(|entry| entry.id == second_entry_id)
         .expect("second occurrence");
     assert!(!untouched_entry.saved && !untouched_entry.read && untouched_entry.queued);
+}
+
+struct ScriptedTransport {
+    requests: Vec<SyncRequest>,
+    responses: VecDeque<Result<SyncResponse, &'static str>>,
+}
+
+impl SyncTransport for ScriptedTransport {
+    type Error = &'static str;
+
+    fn exchange(&mut self, request: &SyncRequest) -> Result<SyncResponse, Self::Error> {
+        self.requests.push(request.clone());
+        self.responses.pop_front().expect("scripted response")
+    }
+}
+
+fn sync_response(
+    ack_ids: Vec<String>,
+    from_cursor: u64,
+    next_cursor: u64,
+    events: Vec<SyncEvent>,
+    has_more: bool,
+) -> SyncResponse {
+    SyncResponse {
+        ack_ids,
+        changes: batch(from_cursor, next_cursor, events),
+        has_more,
+    }
+}
+
+fn store_with_pending(db: &TestDb, count: usize) -> Store {
+    let mut store = Store::open(db.path()).expect("open store");
+    store.import(EDITION.as_bytes()).expect("import edition");
+    let entries = store.entries().expect("entries");
+    for entry in entries.iter().take(count) {
+        store
+            .apply(&entry.id, Action::Save)
+            .expect("record local event");
+    }
+    store
+}
+
+#[test]
+fn orchestration_replays_after_a_lost_response_without_losing_pending_events() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 1);
+    let pending = store.pending_sync_events().unwrap();
+    let remote = event("remote-after-loss", "remote-entry", &[], Action::Skip);
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([
+            Err("response lost after server commit"),
+            Ok(sync_response(
+                vec![pending[0].event.id.clone()],
+                0,
+                1,
+                vec![remote.clone()],
+                false,
+            )),
+        ]),
+    };
+
+    assert!(matches!(
+        store.sync(&mut transport, SyncLimits::default()),
+        Err(SyncRunError::Transport("response lost after server commit"))
+    ));
+    assert_eq!(store.pending_sync_events().unwrap(), pending);
+    assert_eq!(store.sync_state().unwrap().cursor(), 0);
+
+    let report = store
+        .sync(&mut transport, SyncLimits::default())
+        .expect("replay response");
+    assert_eq!(report.cursor, 1);
+    assert_eq!(report.acknowledged_events, 1);
+    assert_eq!(store.pending_sync_events().unwrap().len(), 0);
+    assert!(store
+        .sync_state()
+        .unwrap()
+        .events()
+        .any(|stored| stored == &remote));
+    assert_eq!(transport.requests.len(), 2);
+    assert_eq!(transport.requests[0], transport.requests[1]);
+}
+
+#[test]
+fn orchestration_rolls_back_acknowledgments_and_changes_together() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 1);
+    let pending = store.pending_sync_events().unwrap();
+    let connection = Connection::open(db.path()).expect("open trigger connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_sync_cursor_update
+             BEFORE UPDATE OF cursor ON sync_metadata
+             BEGIN
+                SELECT RAISE(ABORT, 'injected cursor failure');
+             END;",
+        )
+        .expect("install cursor failure trigger");
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([Ok(sync_response(
+            vec![pending[0].event.id.clone()],
+            0,
+            1,
+            vec![event("must-roll-back", "remote-entry", &[], Action::Skip)],
+            false,
+        ))]),
+    };
+
+    assert!(matches!(
+        store.sync(&mut transport, SyncLimits::default()),
+        Err(SyncRunError::Store(_))
+    ));
+    assert_eq!(store.pending_sync_events().unwrap(), pending);
+    let unchanged = store.sync_state().unwrap();
+    assert_eq!(unchanged.cursor(), 0);
+    assert_eq!(unchanged.events().count(), 1);
+
+    connection
+        .execute_batch("DROP TRIGGER fail_sync_cursor_update;")
+        .expect("remove cursor failure trigger");
+    let mut replay_transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([Ok(sync_response(
+            vec![pending[0].event.id.clone()],
+            0,
+            1,
+            vec![event("must-roll-back", "remote-entry", &[], Action::Skip)],
+            false,
+        ))]),
+    };
+    store
+        .sync(&mut replay_transport, SyncLimits::default())
+        .expect("commit response after rollback");
+    assert_eq!(store.pending_sync_events().unwrap().len(), 0);
+    assert_eq!(store.sync_state().unwrap().cursor(), 1);
+}
+
+#[test]
+fn orchestration_paginates_with_ordered_bounded_pending_and_advancing_cursor() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 2);
+    let pending = store.pending_sync_events().unwrap();
+    let first_remote = event("page-one", "remote-one", &[], Action::Skip);
+    let second_remote = event("page-two", "remote-two", &["page-one"], Action::Skip);
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([
+            Ok(sync_response(
+                vec![pending[0].event.id.clone()],
+                0,
+                2,
+                vec![first_remote],
+                true,
+            )),
+            Ok(sync_response(
+                vec![pending[1].event.id.clone()],
+                2,
+                4,
+                vec![second_remote],
+                false,
+            )),
+        ]),
+    };
+    let report = store
+        .sync(
+            &mut transport,
+            SyncLimits {
+                max_events_per_batch: 1,
+                max_round_trips: 3,
+            },
+        )
+        .expect("complete paginated sync");
+
+    assert_eq!(report.round_trips, 2);
+    assert_eq!(report.acknowledged_events, 2);
+    assert_eq!(report.cursor, 4);
+    assert!(!report.has_more);
+    assert_eq!(transport.requests[0].cursor, 0);
+    assert_eq!(transport.requests[1].cursor, 2);
+    assert_eq!(transport.requests[0].pending, vec![pending[0].clone()]);
+    assert_eq!(transport.requests[1].pending, vec![pending[1].clone()]);
+    assert_eq!(transport.requests[0].device_id, pending[0].device_id);
+    assert_eq!(store.pending_sync_events().unwrap().len(), 0);
+}
+
+#[test]
+fn orchestration_rejects_unrequested_acknowledgments_without_committing() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 1);
+    let pending = store.pending_sync_events().unwrap();
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([Ok(sync_response(
+            vec!["not-requested".to_owned()],
+            0,
+            1,
+            vec![event("must-not-commit", "remote-entry", &[], Action::Skip)],
+            false,
+        ))]),
+    };
+
+    assert!(matches!(
+        store.sync(&mut transport, SyncLimits::default()),
+        Err(SyncRunError::UnexpectedAcknowledgment(id)) if id == "not-requested"
+    ));
+    assert_eq!(store.pending_sync_events().unwrap(), pending);
+    assert_eq!(store.sync_state().unwrap().cursor(), 0);
+    assert_eq!(store.sync_state().unwrap().events().count(), 1);
+}
+
+#[test]
+fn orchestration_rejects_no_progress_pagination_without_acknowledging() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 1);
+    let pending = store.pending_sync_events().unwrap();
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([Ok(sync_response(
+            vec![pending[0].event.id.clone()],
+            0,
+            0,
+            Vec::new(),
+            true,
+        ))]),
+    };
+
+    assert!(matches!(
+        store.sync(&mut transport, SyncLimits::default()),
+        Err(SyncRunError::NoProgress { cursor: 0 })
+    ));
+    assert_eq!(store.pending_sync_events().unwrap(), pending);
+    assert_eq!(store.sync_state().unwrap().cursor(), 0);
+}
+
+#[derive(Default)]
+struct FakeSyncService {
+    events: Vec<SyncEvent>,
+}
+
+struct FakeServerTransport<'a>(&'a Mutex<FakeSyncService>);
+
+impl SyncTransport for FakeServerTransport<'_> {
+    type Error = String;
+
+    fn exchange(&mut self, request: &SyncRequest) -> Result<SyncResponse, Self::Error> {
+        let mut service = self.0.lock().expect("lock fake service");
+        let mut ack_ids = Vec::new();
+        for pending in &request.pending {
+            if let Some(existing) = service
+                .events
+                .iter()
+                .find(|event| event.id == pending.event.id)
+            {
+                if existing != &pending.event {
+                    return Err(format!("event {} conflicts", pending.event.id));
+                }
+            } else {
+                service.events.push(pending.event.clone());
+            }
+            ack_ids.push(pending.event.id.clone());
+        }
+
+        let from = usize::try_from(request.cursor).map_err(|error| error.to_string())?;
+        if from > service.events.len() {
+            return Err("request cursor is beyond fake service history".to_owned());
+        }
+        let events = service.events[from..].to_vec();
+        let next_cursor = u64::try_from(service.events.len()).map_err(|error| error.to_string())?;
+        Ok(sync_response(
+            ack_ids,
+            request.cursor,
+            next_cursor,
+            events,
+            false,
+        ))
+    }
+}
+
+#[test]
+fn two_stores_converge_through_the_same_fake_sync_transport() {
+    let first_db = TestDb::new();
+    let second_db = TestDb::new();
+    let mut first = Store::open(first_db.path()).expect("open first store");
+    let mut second = Store::open(second_db.path()).expect("open second store");
+    first
+        .import(EDITION.as_bytes())
+        .expect("import first edition");
+    second
+        .import(EDITION.as_bytes())
+        .expect("import second edition");
+    let entries = first.entries().expect("entries");
+    first
+        .apply(&entries[0].id, Action::Save)
+        .expect("save on first store");
+    second
+        .apply(&entries[1].id, Action::Read)
+        .expect("read on second store");
+    let service = Mutex::new(FakeSyncService::default());
+
+    first
+        .sync(&mut FakeServerTransport(&service), SyncLimits::default())
+        .expect("sync first store");
+    second
+        .sync(&mut FakeServerTransport(&service), SyncLimits::default())
+        .expect("sync second store");
+    first
+        .sync(&mut FakeServerTransport(&service), SyncLimits::default())
+        .expect("fetch second store event");
+
+    assert_eq!(first.entries().unwrap(), second.entries().unwrap());
+    assert_eq!(first.pending_sync_events().unwrap().len(), 0);
+    assert_eq!(second.pending_sync_events().unwrap().len(), 0);
+    assert_eq!(first.sync_state().unwrap(), second.sync_state().unwrap());
+}
+
+#[test]
+fn orchestration_stops_after_the_configured_round_trip_limit() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 0);
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([
+            Ok(sync_response(
+                Vec::new(),
+                0,
+                1,
+                vec![event("first-page", "remote-entry", &[], Action::Skip)],
+                true,
+            )),
+            Ok(sync_response(Vec::new(), 1, 2, Vec::new(), false)),
+        ]),
+    };
+
+    let report = store
+        .sync(
+            &mut transport,
+            SyncLimits {
+                max_events_per_batch: 1,
+                max_round_trips: 1,
+            },
+        )
+        .expect("stop at configured bound");
+    assert_eq!(report.round_trips, 1);
+    assert_eq!(report.cursor, 1);
+    assert!(report.has_more);
+    assert_eq!(transport.requests.len(), 1);
+}
+
+#[test]
+fn orchestration_rejects_responses_over_the_event_bound_before_commit() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 1);
+    let pending = store.pending_sync_events().unwrap();
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: VecDeque::from([Ok(sync_response(
+            vec![pending[0].event.id.clone()],
+            0,
+            2,
+            vec![
+                event("too-large-one", "remote-one", &[], Action::Skip),
+                event("too-large-two", "remote-two", &[], Action::Skip),
+            ],
+            false,
+        ))]),
+    };
+
+    assert!(matches!(
+        store.sync(
+            &mut transport,
+            SyncLimits {
+                max_events_per_batch: 1,
+                max_round_trips: 1,
+            }
+        ),
+        Err(SyncRunError::ResponseTooLarge { limit: 1, found: 2 })
+    ));
+    assert_eq!(store.pending_sync_events().unwrap(), pending);
+    assert_eq!(store.sync_state().unwrap().cursor(), 0);
+    assert_eq!(store.sync_state().unwrap().events().count(), 1);
+}
+
+#[test]
+fn empty_download_does_not_strand_second_upload_page() {
+    let db = TestDb::new();
+    let mut store = store_with_pending(&db, 2);
+    let pending = store.pending_sync_events().unwrap();
+    let mut transport = ScriptedTransport {
+        requests: Vec::new(),
+        responses: pending
+            .iter()
+            .map(|item| {
+                Ok(sync_response(
+                    vec![item.event.id.clone()],
+                    0,
+                    0,
+                    vec![],
+                    false,
+                ))
+            })
+            .collect(),
+    };
+    let report = store
+        .sync(
+            &mut transport,
+            SyncLimits {
+                max_events_per_batch: 1,
+                max_round_trips: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(report.acknowledged_events, 2);
+    assert!(!report.has_more);
+    assert_eq!(store.pending_sync_events().unwrap().len(), 0);
 }

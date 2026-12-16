@@ -2,11 +2,13 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
 mod anchors;
 mod document;
+mod jobs;
 mod markdown;
 mod sync;
 mod sync_store;
@@ -15,13 +17,14 @@ pub use document::{
     Document, DocumentBlock, DocumentBlockKind, DocumentLink, DocumentPart, DocumentPositionError,
     DocumentPositionMapping, DocumentPositionNotice,
 };
+pub use jobs::{ResearchJob, ResearchJobStatus};
 use markdown::parse_edition;
 pub use sync::{
-    PendingSyncEvent, SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncProjection,
-    SyncReadSource, SyncState,
+    PendingSyncEvent, SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncLimits, SyncProjection,
+    SyncReadSource, SyncReport, SyncRequest, SyncResponse, SyncRunError, SyncState, SyncTransport,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -70,6 +73,11 @@ pub enum StoreError {
     EventAlreadyUndone(String),
     Sync(SyncError),
     SyncCursorOutOfRange(u64),
+    InvalidResearchJob(String),
+    ResearchJobAlreadyExists(String),
+    StaleResearchAttempt(String),
+    RevisedResearchContent(String),
+    ResearchJobCompletionConflict(String),
     UnsupportedSchema(i64),
     CorruptDatabase(String),
 }
@@ -88,6 +96,15 @@ impl fmt::Display for StoreError {
             Self::Sync(error) => write!(f, "sync batch rejected: {error}"),
             Self::SyncCursorOutOfRange(cursor) => {
                 write!(f, "sync cursor {cursor} exceeds SQLite's integer range")
+            }
+            Self::InvalidResearchJob(message) => write!(f, "invalid research job: {message}"),
+            Self::ResearchJobAlreadyExists(id) => write!(f, "research job {id} already exists"),
+            Self::StaleResearchAttempt(id) => write!(f, "research job {id} attempt is stale"),
+            Self::RevisedResearchContent(id) => {
+                write!(f, "research job {id} targets a revised content version")
+            }
+            Self::ResearchJobCompletionConflict(id) => {
+                write!(f, "research job {id} was completed with different output")
             }
             Self::UnsupportedSchema(version) => {
                 write!(f, "database schema version {version} is not supported")
@@ -169,7 +186,7 @@ impl Store {
                 )?;
                 transaction.commit()?;
             }
-            1 | 2 | 3 | SCHEMA_VERSION => {}
+            1 | 2 | 3 | 4 | SCHEMA_VERSION => {}
             other => return Err(StoreError::UnsupportedSchema(other)),
         }
         if version < 2 {
@@ -184,10 +201,16 @@ impl Store {
             sync_store::migrate(&transaction)?;
             transaction.commit()?;
         }
-        if version < SCHEMA_VERSION {
+        if version < 4 {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             sync_store::migrate_outbox(&transaction)?;
+            transaction.commit()?;
+        }
+        if version < SCHEMA_VERSION {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            jobs::migrate(&transaction)?;
             transaction.commit()?;
         }
 
@@ -232,6 +255,170 @@ impl Store {
     /// Marks a local wire event as acknowledged; repeating an acknowledgment is safe.
     pub fn acknowledge_sync_event(&mut self, wire_event_id: &str) -> Result<(), StoreError> {
         sync_store::acknowledge(&mut self.connection, wire_event_id)
+    }
+
+    /// Exchanges bounded outbox pages and atomically commits each valid response.
+    pub fn sync<T: SyncTransport>(
+        &mut self,
+        transport: &mut T,
+        limits: SyncLimits,
+    ) -> Result<SyncReport, SyncRunError<T::Error>> {
+        if limits.max_events_per_batch == 0 || limits.max_round_trips == 0 {
+            return Err(SyncRunError::InvalidLimits);
+        }
+
+        let mut round_trips = 0;
+        let mut acknowledged_events: usize = 0;
+        let mut cursor = 0;
+        let mut has_more = false;
+
+        while round_trips < limits.max_round_trips {
+            let (device_id, state, pending) = self.sync_snapshot().map_err(SyncRunError::Store)?;
+            let pending_count = pending.len();
+            let request = SyncRequest {
+                device_id,
+                cursor: state.cursor(),
+                pending: pending
+                    .into_iter()
+                    .take(limits.max_events_per_batch)
+                    .collect(),
+            };
+            let response = transport
+                .exchange(&request)
+                .map_err(SyncRunError::Transport)?;
+            if response.changes.events.len() > limits.max_events_per_batch {
+                return Err(SyncRunError::ResponseTooLarge {
+                    limit: limits.max_events_per_batch,
+                    found: response.changes.events.len(),
+                });
+            }
+
+            let requested_ids = request
+                .pending
+                .iter()
+                .map(|pending| pending.event.id.as_str())
+                .collect::<HashSet<_>>();
+            let mut acknowledged_ids = HashSet::new();
+            for event_id in &response.ack_ids {
+                if !acknowledged_ids.insert(event_id.as_str()) {
+                    return Err(SyncRunError::DuplicateAcknowledgment(event_id.clone()));
+                }
+                if !requested_ids.contains(event_id.as_str()) {
+                    return Err(SyncRunError::UnexpectedAcknowledgment(event_id.clone()));
+                }
+            }
+
+            let proposed_state = state
+                .reconcile_batch(&response.changes)
+                .map_err(|error| SyncRunError::Store(StoreError::Sync(error)))?;
+            if response.has_more && proposed_state == state {
+                return Err(SyncRunError::NoProgress {
+                    cursor: state.cursor(),
+                });
+            }
+
+            let committed = sync_store::commit_sync_response(
+                &mut self.connection,
+                &response.ack_ids,
+                &response.changes,
+            )
+            .map_err(SyncRunError::Store)?;
+            round_trips += 1;
+            acknowledged_events = acknowledged_events.saturating_add(response.ack_ids.len());
+            cursor = committed.cursor();
+            has_more = response.has_more || pending_count > response.ack_ids.len();
+            if !has_more || (!response.has_more && response.ack_ids.is_empty()) {
+                break;
+            }
+        }
+
+        Ok(SyncReport {
+            round_trips,
+            acknowledged_events,
+            cursor,
+            has_more,
+        })
+    }
+
+    fn sync_snapshot(&self) -> Result<(String, SyncState, Vec<PendingSyncEvent>), StoreError> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let state = sync_store::snapshot(&snapshot)?;
+        snapshot.commit()?;
+        Ok(state)
+    }
+
+    /// Enqueues a task tied to the current revision of a content entry.
+    pub fn enqueue_research_job(
+        &mut self,
+        job_id: &str,
+        task: &str,
+        content_id: &str,
+        revision: i64,
+        max_attempts: u32,
+    ) -> Result<(), StoreError> {
+        jobs::enqueue(
+            &mut self.connection,
+            job_id,
+            task,
+            content_id,
+            revision,
+            max_attempts,
+        )
+    }
+
+    /// Atomically claims one eligible job and advances its fenced attempt number.
+    pub fn dispatch_research_job(
+        &mut self,
+        owner: &str,
+        now: i64,
+        lease_millis: i64,
+    ) -> Result<Option<ResearchJob>, StoreError> {
+        jobs::dispatch(&mut self.connection, owner, now, lease_millis)
+    }
+
+    /// Persists a checkpoint only while the caller owns the current live attempt.
+    pub fn checkpoint_research_job(
+        &mut self,
+        job_id: &str,
+        owner: &str,
+        attempt: u32,
+        cursor: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        jobs::checkpoint(&mut self.connection, job_id, owner, attempt, cursor, now)
+    }
+
+    /// Returns a failed attempt to the queue, or exhausts its retry budget.
+    pub fn retry_research_job(
+        &mut self,
+        job_id: &str,
+        owner: &str,
+        attempt: u32,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        jobs::retry(&mut self.connection, job_id, owner, attempt, now)
+    }
+
+    /// Completes the current attempt with a SHA-256 output digest; exact replay is safe.
+    pub fn complete_research_job(
+        &mut self,
+        job_id: &str,
+        owner: &str,
+        attempt: u32,
+        output: &[u8],
+        now: i64,
+    ) -> Result<String, StoreError> {
+        jobs::complete(&mut self.connection, job_id, owner, attempt, output, now)
+    }
+
+    /// Cancels queued or running work; repeating cancellation is safe.
+    pub fn cancel_research_job(&mut self, job_id: &str) -> Result<(), StoreError> {
+        jobs::cancel(&mut self.connection, job_id)
+    }
+
+    /// Reads the durable job state, including its last checkpoint and output digest.
+    pub fn research_job(&self, job_id: &str) -> Result<ResearchJob, StoreError> {
+        jobs::get(&self.connection, job_id)
     }
 
     pub fn import(&mut self, bytes: &[u8]) -> Result<(), StoreError> {

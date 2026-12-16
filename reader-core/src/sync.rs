@@ -22,6 +22,110 @@ pub struct PendingSyncEvent {
     pub event: SyncEvent,
 }
 
+/// The bounded local state sent to a sync service in one round trip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncRequest {
+    pub device_id: String,
+    pub cursor: u64,
+    pub pending: Vec<PendingSyncEvent>,
+}
+
+/// A service reply, including the inbound cursor range and acknowledged wire IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncResponse {
+    pub ack_ids: Vec<String>,
+    pub changes: SyncBatch,
+    pub has_more: bool,
+}
+
+/// The maximum event count per request/reply and maximum round trips per run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncLimits {
+    pub max_events_per_batch: usize,
+    pub max_round_trips: usize,
+}
+
+impl Default for SyncLimits {
+    fn default() -> Self {
+        Self {
+            max_events_per_batch: 100,
+            max_round_trips: 10,
+        }
+    }
+}
+
+/// Summary of one bounded synchronization run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncReport {
+    pub round_trips: usize,
+    pub acknowledged_events: usize,
+    pub cursor: u64,
+    /// True when the service indicated more pages after the round-trip limit.
+    pub has_more: bool,
+}
+
+/// Injectable boundary for exchanging sync requests and responses.
+pub trait SyncTransport {
+    type Error;
+
+    fn exchange(&mut self, request: &SyncRequest) -> Result<SyncResponse, Self::Error>;
+}
+
+/// A sync run could not safely apply a transport response.
+#[derive(Debug)]
+pub enum SyncRunError<E> {
+    Store(crate::StoreError),
+    Transport(E),
+    InvalidLimits,
+    ResponseTooLarge { limit: usize, found: usize },
+    UnexpectedAcknowledgment(String),
+    DuplicateAcknowledgment(String),
+    NoProgress { cursor: u64 },
+}
+
+impl<E: fmt::Display> fmt::Display for SyncRunError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => write!(f, "sync store error: {error}"),
+            Self::Transport(error) => write!(f, "sync transport error: {error}"),
+            Self::InvalidLimits => write!(f, "sync limits must be nonzero"),
+            Self::ResponseTooLarge { limit, found } => write!(
+                f,
+                "sync response contains {found} events, exceeding limit {limit}"
+            ),
+            Self::UnexpectedAcknowledgment(event_id) => {
+                write!(f, "sync service acknowledged unrequested event {event_id}")
+            }
+            Self::DuplicateAcknowledgment(event_id) => {
+                write!(
+                    f,
+                    "sync service repeated acknowledgment for event {event_id}"
+                )
+            }
+            Self::NoProgress { cursor } => {
+                write!(
+                    f,
+                    "sync service reported more pages without progress at cursor {cursor}"
+                )
+            }
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for SyncRunError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Transport(error) => Some(error),
+            Self::InvalidLimits
+            | Self::ResponseTooLarge { .. }
+            | Self::UnexpectedAcknowledgment(_)
+            | Self::DuplicateAcknowledgment(_)
+            | Self::NoProgress { .. } => None,
+        }
+    }
+}
+
 /// The durable change represented by a synchronization event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncEventKind {
