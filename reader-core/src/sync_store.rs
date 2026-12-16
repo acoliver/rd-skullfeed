@@ -203,6 +203,12 @@ pub(crate) fn record_local_event(
 }
 
 pub(crate) fn pending_events(connection: &Connection) -> Result<Vec<PendingSyncEvent>, StoreError> {
+    let device_id = device_id(connection)?;
+    let state = load_state(connection)?;
+    pending_events_for(connection, &device_id, &state)
+}
+
+pub(crate) fn device_id(connection: &Connection) -> Result<String, StoreError> {
     let device_id: String = connection
         .query_row(
             "SELECT device_id FROM sync_metadata WHERE singleton = 1",
@@ -216,8 +222,23 @@ pub(crate) fn pending_events(connection: &Connection) -> Result<Vec<PendingSyncE
             "sync device ID is empty".to_owned(),
         ));
     }
+    Ok(device_id)
+}
 
+pub(crate) fn snapshot(
+    connection: &Connection,
+) -> Result<(String, SyncState, Vec<PendingSyncEvent>), StoreError> {
+    let device_id = device_id(connection)?;
     let state = load_state(connection)?;
+    let pending = pending_events_for(connection, &device_id, &state)?;
+    Ok((device_id, state, pending))
+}
+
+fn pending_events_for(
+    connection: &Connection,
+    device_id: &str,
+    state: &SyncState,
+) -> Result<Vec<PendingSyncEvent>, StoreError> {
     let events_by_id = state
         .events()
         .map(|event| (event.id.as_str(), event))
@@ -255,7 +276,7 @@ pub(crate) fn pending_events(connection: &Connection) -> Result<Vec<PendingSyncE
                 ))
             })?;
             Ok(PendingSyncEvent {
-                device_id: device_id.clone(),
+                device_id: device_id.to_owned(),
                 sequence,
                 base_cursor,
                 event: (*event).clone(),
@@ -320,7 +341,38 @@ pub(crate) fn reconcile(
     batch: &SyncBatch,
 ) -> Result<SyncState, StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current = load_state(&transaction)?;
+    let reconciled = reconcile_in_transaction(&transaction, batch)?;
+    transaction.commit()?;
+    Ok(reconciled)
+}
+
+pub(crate) fn commit_sync_response(
+    connection: &mut Connection,
+    acknowledged_ids: &[String],
+    batch: &SyncBatch,
+) -> Result<SyncState, StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for event_id in acknowledged_ids {
+        let updated = transaction.execute(
+            "UPDATE local_sync_outbox SET acknowledged = 1 WHERE wire_event_id = ?1",
+            [event_id],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::CorruptDatabase(format!(
+                "acknowledged event {event_id} is missing from the local outbox"
+            )));
+        }
+    }
+    let reconciled = reconcile_in_transaction(&transaction, batch)?;
+    transaction.commit()?;
+    Ok(reconciled)
+}
+
+fn reconcile_in_transaction(
+    transaction: &Transaction<'_>,
+    batch: &SyncBatch,
+) -> Result<SyncState, StoreError> {
+    let current = load_state(transaction)?;
     let reconciled = current.reconcile_batch(batch).map_err(StoreError::Sync)?;
     let cursor = i64::try_from(reconciled.cursor())
         .map_err(|_| StoreError::SyncCursorOutOfRange(reconciled.cursor()))?;
@@ -334,10 +386,10 @@ pub(crate) fn reconcile(
         .filter(|event| !existing_ids.contains(event.id.as_str()))
         .collect::<Vec<_>>();
     for event in &new_events {
-        persist_event(&transaction, event)?;
+        persist_event(transaction, event)?;
     }
     for event in new_events {
-        persist_event_parents(&transaction, event)?;
+        persist_event_parents(transaction, event)?;
     }
 
     let updated = transaction.execute(
@@ -349,7 +401,6 @@ pub(crate) fn reconcile(
             "sync metadata row is missing".to_owned(),
         ));
     }
-    transaction.commit()?;
     Ok(reconciled)
 }
 

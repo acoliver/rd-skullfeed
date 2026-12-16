@@ -2,6 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -17,8 +18,8 @@ pub use document::{
 };
 use markdown::parse_edition;
 pub use sync::{
-    PendingSyncEvent, SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncProjection,
-    SyncReadSource, SyncState,
+    PendingSyncEvent, SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncLimits, SyncProjection,
+    SyncReadSource, SyncReport, SyncRequest, SyncResponse, SyncRunError, SyncState, SyncTransport,
 };
 
 const SCHEMA_VERSION: i64 = 4;
@@ -232,6 +233,96 @@ impl Store {
     /// Marks a local wire event as acknowledged; repeating an acknowledgment is safe.
     pub fn acknowledge_sync_event(&mut self, wire_event_id: &str) -> Result<(), StoreError> {
         sync_store::acknowledge(&mut self.connection, wire_event_id)
+    }
+
+    /// Exchanges bounded outbox pages and atomically commits each valid response.
+    pub fn sync<T: SyncTransport>(
+        &mut self,
+        transport: &mut T,
+        limits: SyncLimits,
+    ) -> Result<SyncReport, SyncRunError<T::Error>> {
+        if limits.max_events_per_batch == 0 || limits.max_round_trips == 0 {
+            return Err(SyncRunError::InvalidLimits);
+        }
+
+        let mut round_trips = 0;
+        let mut acknowledged_events: usize = 0;
+        let mut cursor = 0;
+        let mut has_more = false;
+
+        while round_trips < limits.max_round_trips {
+            let (device_id, state, pending) = self.sync_snapshot().map_err(SyncRunError::Store)?;
+            let pending_count = pending.len();
+            let request = SyncRequest {
+                device_id,
+                cursor: state.cursor(),
+                pending: pending
+                    .into_iter()
+                    .take(limits.max_events_per_batch)
+                    .collect(),
+            };
+            let response = transport
+                .exchange(&request)
+                .map_err(SyncRunError::Transport)?;
+            if response.changes.events.len() > limits.max_events_per_batch {
+                return Err(SyncRunError::ResponseTooLarge {
+                    limit: limits.max_events_per_batch,
+                    found: response.changes.events.len(),
+                });
+            }
+
+            let requested_ids = request
+                .pending
+                .iter()
+                .map(|pending| pending.event.id.as_str())
+                .collect::<HashSet<_>>();
+            let mut acknowledged_ids = HashSet::new();
+            for event_id in &response.ack_ids {
+                if !acknowledged_ids.insert(event_id.as_str()) {
+                    return Err(SyncRunError::DuplicateAcknowledgment(event_id.clone()));
+                }
+                if !requested_ids.contains(event_id.as_str()) {
+                    return Err(SyncRunError::UnexpectedAcknowledgment(event_id.clone()));
+                }
+            }
+
+            let proposed_state = state
+                .reconcile_batch(&response.changes)
+                .map_err(|error| SyncRunError::Store(StoreError::Sync(error)))?;
+            if response.has_more && proposed_state == state {
+                return Err(SyncRunError::NoProgress {
+                    cursor: state.cursor(),
+                });
+            }
+
+            let committed = sync_store::commit_sync_response(
+                &mut self.connection,
+                &response.ack_ids,
+                &response.changes,
+            )
+            .map_err(SyncRunError::Store)?;
+            round_trips += 1;
+            acknowledged_events = acknowledged_events.saturating_add(response.ack_ids.len());
+            cursor = committed.cursor();
+            has_more = response.has_more || pending_count > response.ack_ids.len();
+            if !has_more || (!response.has_more && response.ack_ids.is_empty()) {
+                break;
+            }
+        }
+
+        Ok(SyncReport {
+            round_trips,
+            acknowledged_events,
+            cursor,
+            has_more,
+        })
+    }
+
+    fn sync_snapshot(&self) -> Result<(String, SyncState, Vec<PendingSyncEvent>), StoreError> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let state = sync_store::snapshot(&snapshot)?;
+        snapshot.commit()?;
+        Ok(state)
     }
 
     pub fn import(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
