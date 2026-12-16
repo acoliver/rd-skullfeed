@@ -2,7 +2,6 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -18,10 +17,11 @@ pub use document::{
 };
 use markdown::parse_edition;
 pub use sync::{
-    SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncProjection, SyncReadSource, SyncState,
+    PendingSyncEvent, SyncBatch, SyncError, SyncEvent, SyncEventKind, SyncProjection,
+    SyncReadSource, SyncState,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -169,7 +169,7 @@ impl Store {
                 )?;
                 transaction.commit()?;
             }
-            1 | 2 | SCHEMA_VERSION => {}
+            1 | 2 | 3 | SCHEMA_VERSION => {}
             other => return Err(StoreError::UnsupportedSchema(other)),
         }
         if version < 2 {
@@ -178,10 +178,16 @@ impl Store {
             anchors::migrate(&transaction)?;
             transaction.commit()?;
         }
-        if version < SCHEMA_VERSION {
+        if version < 3 {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             sync_store::migrate(&transaction)?;
+            transaction.commit()?;
+        }
+        if version < SCHEMA_VERSION {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            sync_store::migrate_outbox(&transaction)?;
             transaction.commit()?;
         }
 
@@ -213,6 +219,19 @@ impl Store {
         let state = sync_store::load_state(&snapshot)?;
         snapshot.commit()?;
         Ok(state)
+    }
+
+    /// Returns unacknowledged local events in their durable sequence order.
+    pub fn pending_sync_events(&self) -> Result<Vec<PendingSyncEvent>, StoreError> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let events = sync_store::pending_events(&snapshot)?;
+        snapshot.commit()?;
+        Ok(events)
+    }
+
+    /// Marks a local wire event as acknowledged; repeating an acknowledgment is safe.
+    pub fn acknowledge_sync_event(&mut self, wire_event_id: &str) -> Result<(), StoreError> {
+        sync_store::acknowledge(&mut self.connection, wire_event_id)
     }
 
     pub fn import(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
@@ -295,52 +314,34 @@ impl Store {
     }
 
     pub fn entries(&self) -> Result<Vec<Entry>, StoreError> {
-        let mut statement = self.connection.prepare(
-            "SELECT entry_id, title, summary, more
-             FROM entries e JOIN editions d USING (edition_id)
-             ORDER BY d.series COLLATE NOCASE, d.edition_number, e.ordinal, e.entry_id",
-        )?;
-        let stored_entries = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let snapshot = self.connection.unchecked_transaction()?;
+        let stored_entries = {
+            let mut statement = snapshot.prepare(
+                "SELECT entry_id, title, summary, more
+                 FROM entries e JOIN editions d USING (edition_id)
+                 ORDER BY d.series COLLATE NOCASE, d.edition_number, e.ordinal, e.entry_id",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
 
-        let events = self.events()?;
-        let undone = events
-            .iter()
-            .filter_map(|event| match &event.kind {
-                EventKind::Undo { target_event_id } => Some(target_event_id.as_str()),
-                EventKind::Action(_) => None,
-            })
-            .collect::<HashSet<_>>();
-        let mut projections = HashMap::new();
-        for (id, _, _, _) in &stored_entries {
-            projections.insert(id.clone(), Projection::initial());
-        }
-        for event in &events {
-            if undone.contains(event.id.as_str()) {
-                continue;
-            }
-            if let (Some(projection), EventKind::Action(action)) =
-                (projections.get_mut(&event.entry_id), &event.kind)
-            {
-                projection.apply(*action);
-            }
-        }
+        let projections = sync_store::load_state(&snapshot)?.projections();
+        snapshot.commit()?;
 
-        stored_entries
+        Ok(stored_entries
             .into_iter()
             .map(|(id, title, summary, more)| {
-                let projection = projections.get(&id).ok_or_else(|| {
-                    StoreError::CorruptDatabase(format!("entry {id} has no projection"))
-                })?;
-                Ok(Entry {
+                let projection = projections.get(&id).copied().unwrap_or_default();
+                Entry {
                     id,
                     title,
                     summary,
@@ -348,9 +349,9 @@ impl Store {
                     saved: projection.saved,
                     read: projection.read,
                     queued: projection.queued,
-                })
+                }
             })
-            .collect()
+            .collect())
     }
 
     pub fn apply(&mut self, id: &str, action: Action) -> Result<(), StoreError> {
@@ -371,6 +372,14 @@ impl Store {
             "INSERT INTO events (sequence, event_id, entry_id, revision, kind, action)
              VALUES (?1, ?2, ?3, ?4, 'action', ?5)",
             params![sequence, event_id, id, revision, action.as_str()],
+        )?;
+        sync_store::record_local_event(
+            &transaction,
+            &event_id,
+            sequence,
+            id,
+            revision,
+            &EventKind::Action(action),
         )?;
         transaction.commit()?;
         Ok(())
@@ -516,36 +525,6 @@ impl Store {
     }
 }
 
-struct Projection {
-    saved: bool,
-    read: bool,
-    queued: bool,
-}
-
-impl Projection {
-    fn initial() -> Self {
-        Self {
-            saved: false,
-            read: false,
-            queued: true,
-        }
-    }
-
-    fn apply(&mut self, action: Action) {
-        match action {
-            Action::Open => {}
-            Action::Save => {
-                self.saved = true;
-                self.queued = false;
-            }
-            Action::Skip | Action::More => self.queued = false,
-            Action::Read => self.read = true,
-            Action::Unread => self.read = false,
-            Action::Unsave => self.saved = false,
-        }
-    }
-}
-
 impl Action {
     fn as_str(self) -> &'static str {
         match self {
@@ -612,17 +591,28 @@ fn insert_undo_event(
     }
 
     let sequence = next_sequence(transaction)?;
+    let local_event_id = event_id(sequence);
     transaction.execute(
         "INSERT INTO events
             (sequence, event_id, entry_id, revision, kind, target_event_id)
          VALUES (?1, ?2, ?3, ?4, 'undo', ?5)",
         params![
             sequence,
-            event_id(sequence),
+            local_event_id,
             entry_id,
             revision,
             target_event_id,
         ],
+    )?;
+    sync_store::record_local_event(
+        transaction,
+        &local_event_id,
+        sequence,
+        &entry_id,
+        revision,
+        &EventKind::Undo {
+            target_event_id: target_event_id.to_owned(),
+        },
     )?;
     Ok(())
 }
