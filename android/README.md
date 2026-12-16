@@ -15,8 +15,32 @@ Each script optionally sources `android-lab-env.sh`, builds the locked Rust laun
 its target, stages the native library and NDK `libc++_shared.so`, and runs
 Gradle `:app:assembleDebug`. The APK is written to
 `android/app/build/outputs/apk/debug/app-debug.apk`; building the other ABI
-replaces that APK. Set `CARGO_TARGET_DIR` or `SKULLFEED_ANDROID_NATIVE_DIR` to
-change the corresponding generated-file location.
+replaces that APK. After assemble, the script verifies a staged copy before
+atomically publishing the per-ABI artifact:
+
+* `android/build/app-debug-arm64-v8a.apk`
+* `android/build/app-debug-x86_64.apk`
+
+The check requires the selected ABI's `libskullfeed_android.so` and
+`libc++_shared.so`, rejects native libraries for another ABI, and checks every
+packaged native ELF `PT_LOAD` segment for at least 16 KiB alignment and the
+ELF-required file-offset/virtual-address congruence. It also runs
+`zipalign -c -P 16 4` and `apksigner verify` from Android Build Tools 36.0.0.
+If a check fails, the standard Gradle APK remains available for diagnosis but
+the per-ABI verified output is not replaced. Set `CARGO_TARGET_DIR` or
+`SKULLFEED_ANDROID_NATIVE_DIR` to change the corresponding generated-file
+location.
+
+To check an existing APK directly, run from the app directory after sourcing
+the Android lab environment:
+
+```sh
+source ../android-lab-env.sh
+python3 tools/verify_apk.py --apk android/app/build/outputs/apk/debug/app-debug.apk --abi arm64-v8a
+```
+
+Use `--abi x86_64` for an x86_64 APK. The verifier requires SDK Build Tools
+36.0.0 via `ANDROID_HOME` or `ANDROID_SDK_ROOT`.
 
 The Skullfeed crate must expose this Android entry point (with the same winit
 version used by the launcher):

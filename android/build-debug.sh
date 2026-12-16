@@ -64,4 +64,21 @@ cp "$toolchain/sysroot/usr/lib/$target/libc++_shared.so" "$native_dir/$abi/"
     -Pandroid.aapt2FromMavenOverride="$ANDROID_HOME/build-tools/36.0.0/aapt2" \
     :app:assembleDebug
 
-printf 'APK: %s\n' "$android_dir/app/build/outputs/apk/debug/app-debug.apk"
+apk="$android_dir/app/build/outputs/apk/debug/app-debug.apk"
+build_dir="$android_dir/build"
+verified_apk="$build_dir/app-debug-$abi.apk"
+mkdir -p "$build_dir"
+temporary_apk=$(mktemp "$build_dir/.app-debug-$abi.XXXXXX")
+cleanup() {
+    if [[ -n ${temporary_apk:-} ]]; then rm -f -- "$temporary_apk"; fi
+}
+trap cleanup EXIT
+
+cp -- "$apk" "$temporary_apk"
+"${PYTHON:-python3}" "$android_dir/../tools/verify_apk.py" \
+    --apk "$temporary_apk" --abi "$abi"
+mv -f -- "$temporary_apk" "$verified_apk"
+temporary_apk=
+
+printf 'APK: %s\n' "$apk"
+printf 'Verified %s APK: %s\n' "$abi" "$verified_apk"
