@@ -11,4 +11,4 @@ mod desktop;
 pub use desktop::run_android;
 #[cfg(feature = "desktop")]
 #[cfg(not(target_os = "android"))]
-pub use desktop::run_desktop;
+pub use desktop::{offscreen::verify_offscreen, run_desktop};

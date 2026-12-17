@@ -122,6 +122,7 @@ class OcrAssertionTests(unittest.TestCase):
 
 class PointerTargetTests(unittest.TestCase):
     def test_pointer_smoke_targets_match_deck_and_rail_layout_anchors(self):
+        self.assertEqual(pointer_button_center(1400, 900, "SKIP"), (875, 711))
         self.assertEqual(pointer_button_center(1400, 900, "UNDO"), (178, 783))
         self.assertEqual(pointer_button_center(1400, 900, "OPEN"), (588, 711))
 

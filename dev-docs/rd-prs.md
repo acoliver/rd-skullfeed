@@ -13,6 +13,7 @@ The first two changes address gaps confirmed by source inspection. Reproduce eac
 |---|---|---|---|
 | Editorial glyphs | [RD #471](https://github.com/acoliver/real-disunity/issues/471) · source confirmed | Pending | Pending |
 | Android clipboard | [RD #472](https://github.com/acoliver/real-disunity/issues/472) · device test pending | Pending | Pending |
+| Android retained semantics | [RD #474](https://github.com/acoliver/real-disunity/issues/474) · API 36 emulator shows deck, exposes activity title only | Pending | Pending |
 
 ## RD-1 · Allow ordinary editorial Unicode in shared text layout
 
