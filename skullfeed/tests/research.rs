@@ -78,6 +78,50 @@ fn provider_excerpt(index: usize) -> ProviderExcerpt {
 }
 
 #[test]
+fn spanish_question_retains_accents_and_source_text() {
+    let store = store_with("# Trial Edition 1\n\n## 1. La cesta\n\nLa cesta cuesta diez monedas.\n\nEl café cuesta cuatro monedas.\n");
+    let entries = store.entries().unwrap();
+    let result = retrieve(
+        &entries,
+        "¿Cuánto cuesta el café?",
+        5,
+        ProviderSelection::LocalOnly,
+        &skullfeed::research::NeverCancelled,
+    );
+    assert_eq!(result.excerpts.len(), 1);
+    assert_eq!(result.excerpts[0].text, "El café cuesta cuatro monedas.");
+}
+
+#[test]
+fn questions_match_content_terms_without_losing_units_or_negation() {
+    let store = store_with("# Trial Edition 1\n\n## 1. Water wheel\n\nThe water wheel makes 12 turns in 3 minutes.\n\nThe water wheel makes four turns per minute.\n");
+    let entries = store.entries().unwrap();
+    let lookup = |query| {
+        retrieve(
+            &entries,
+            query,
+            5,
+            ProviderSelection::LocalOnly,
+            &skullfeed::research::NeverCancelled,
+        )
+    };
+    let answer = lookup("How many turns per minute does the water wheel make?");
+    assert_eq!(answer.excerpts.len(), 1);
+    assert_eq!(
+        answer.excerpts[0].text,
+        "The water wheel makes four turns per minute."
+    );
+    for query in [
+        "How many turns per hour does the water wheel make?",
+        "What does the water wheel not make?",
+        "How many?",
+        "water wheel hour",
+    ] {
+        assert_eq!(lookup(query).local, LocalStatus::Empty, "{query}");
+    }
+}
+
+#[test]
 fn searches_validated_local_entries_and_attributes_each_excerpt() {
     let store = store_with(SYNTHETIC_EDITION);
     let entries = store.entries().expect("read validated entries");
