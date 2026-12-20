@@ -1,0 +1,203 @@
+[
+  {
+    "id": 0,
+    "answer": "La cesta con pan y huevos cuesta 10 monedas: un pan cuesta 4 monedas y una docena de huevos cuesta 6 monedas, y 4 + 6 = 10.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 1,
+    "answer": "Witness Amara states that the bell was rung at 06:00, while Witness Bram states that the bell was rung at 07:30. The council records both claims without deciding which is correct.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 2,
+    "answer": "",
+    "sources": []
+  },
+  {
+    "id": 3,
+    "answer": "The log ends with the keeper keeping the light.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 4,
+    "answer": "The spring flood rose 1.3 metres in one day, from 2.9 metres to 4.2 metres (4.2 - 2.9 = 1.3). The gauge board records the 2026 high-water mark at 4.2 metres on 14 March.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 5,
+    "answer": "A basket with bread and eggs costs 10 coins: a dozen eggs cost 6 coins and a loaf of bread costs 4 coins, and 6 + 4 = 10.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 6,
+    "answer": "El panadero compra 40 sacos en total: 25 sacos el lunes y 15 sacos el martes, y 25 + 15 = 40.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 7,
+    "answer": "Inspector Cora states that the roof is sound, while Inspector Dario states that the roof needs repair. The inspection file records both claims without deciding which is correct.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 8,
+    "answer": "",
+    "sources": []
+  },
+  {
+    "id": 9,
+    "answer": "The journal ends with the miller grinding grain for the village.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 10,
+    "answer": "The wheel makes 12 turns in 3 minutes, which is 4 turns per minute (12 / 3 = 4); in 10 minutes the wheel makes 40 turns.",
+    "sources": [
+      1
+    ]
+  },
+  {
+    "id": 11,
+    "answer": "Together the deliveries total 40 sacks: 25 sacks on Monday and 15 sacks on Tuesday, and 25 + 15 = 40.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 12,
+    "answer": "El faro destella 10 veces en 60 segundos: destella una vez cada 6 segundos, y 60 / 6 = 10.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 13,
+    "answer": "Logkeeper Esme states that the ship arrived at 09:00, while Logkeeper Farid states that the ship arrived at 10:15. The harbour log records both claims without deciding which is correct.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 14,
+    "answer": "",
+    "sources": []
+  },
+  {
+    "id": 15,
+    "answer": "The diary ends with the keeper lighting the beacon.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 16,
+    "answer": "The beacon flashes once every 6 seconds. In 60 seconds the beacon flashes 10 times (60 / 6 = 10).",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 17,
+    "answer": "The harbour held 20 boats on Monday: 14 fishing boats and 6 cargo boats, and 14 + 6 = 20.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 18,
+    "answer": "El huerto tiene 63 árboles de manzana: cada fila tiene 9 árboles y hay 7 filas, y 9 x 7 = 63.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 19,
+    "answer": "Neighbour Greta states that the fence stands on the north line, while Neighbour Hana states that the fence stands on the south line. The survey file records both claims without deciding which is correct.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 20,
+    "answer": "",
+    "sources": []
+  },
+  {
+    "id": 21,
+    "answer": "The notebook ends with the keeper planting a new row.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 22,
+    "answer": "The orchard grows apple trees in straight rows. Each row holds 9 apple trees and there are 7 rows, so the orchard holds 63 apple trees (9 x 7 = 63).",
+    "sources": [
+      0,
+      1
+    ]
+  },
+  {
+    "id": 23,
+    "answer": "The orchard holds 63 apple trees: each row holds 9 apple trees and there are 7 rows, and 9 x 7 = 63.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 24,
+    "answer": "El festival colgó 80 linternas en total: 45 linternas la primera noche y 35 linternas la segunda noche, y 45 + 35 = 80.",
+    "sources": [
+      1
+    ]
+  },
+  {
+    "id": 25,
+    "answer": "Organiser Ines states that the festival falls on 12 May, while Organiser Jonas states that the festival falls on 19 May. The festival file records both claims without deciding which is correct.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 26,
+    "answer": "",
+    "sources": []
+  },
+  {
+    "id": 27,
+    "answer": "The sketchbook ends with the maker finishing the last lantern.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 28,
+    "answer": "The path lamps mark the safe crossing points.",
+    "sources": [
+      0
+    ]
+  },
+  {
+    "id": 29,
+    "answer": "Together the festival hung 80 lanterns: 45 lanterns on the first evening and 35 lanterns on the second evening, and 45 + 35 = 80.",
+    "sources": [
+      0
+    ]
+  }
+]

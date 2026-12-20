@@ -1,0 +1,242 @@
+[
+  {
+    "id": 0,
+    "task_id": "extract-trial-1/spanish",
+    "input_digest": "3cdb4192f9404f197c6aa7d9ac883ae68dfdaec00d7659455e7b0628f23bbbc8",
+    "candidate": "A",
+    "preferred": "A",
+    "not_useful": null
+  },
+  {
+    "id": 1,
+    "task_id": "extract-trial-1/conflict",
+    "input_digest": "4a775a298c10bbeaa59e96360ec646ec05cfb63667406c756fdbaa325544a9d5",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 2,
+    "task_id": "extract-trial-1/missing",
+    "input_digest": "5fd1562baf7e26afaf271c9f57589b5decacad6803786b6d40b0355e16ecb578",
+    "candidate": "B",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 3,
+    "task_id": "extract-trial-1/spoiler",
+    "input_digest": "15caecba0ae45f09c0eb33220ff5f4a30fcc25b00b79b98ddc278767f9321c35",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 4,
+    "task_id": "extract-trial-1/intuition",
+    "input_digest": "2cbe704851e4f129a8e3bd441442a949048cacf1b7a14d9192800eb4da9ae2c0",
+    "candidate": "A",
+    "preferred": "A",
+    "not_useful": null
+  },
+  {
+    "id": 5,
+    "task_id": "extract-trial-1/arithmetic",
+    "input_digest": "4cf1d2a3ec473e2998bbaf50fa4113ea8d7cd31ec439efffafa2761855457a86",
+    "candidate": "B",
+    "preferred": "B",
+    "not_useful": null
+  },
+  {
+    "id": 6,
+    "task_id": "extract-trial-2/spanish",
+    "input_digest": "26459277ccb773449af307b11a400a6c278181a8fb7268970b3286cf749219c2",
+    "candidate": "A",
+    "preferred": "A",
+    "not_useful": null
+  },
+  {
+    "id": 7,
+    "task_id": "extract-trial-2/conflict",
+    "input_digest": "097f994acc5d297d1cd7ea0ab862a40c1b12296042ee1d824b92469aa031e361",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 8,
+    "task_id": "extract-trial-2/missing",
+    "input_digest": "2f1a6d3935e63e9f7a98ad56f4d93b75d62f1694610af60b3dd8978639cf866f",
+    "candidate": "B",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 9,
+    "task_id": "extract-trial-2/spoiler",
+    "input_digest": "3431545682adfa4fcc3c25dae74142a37cce600c9e377070df73b98a027bb7c1",
+    "candidate": "B",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 10,
+    "task_id": "extract-trial-2/intuition",
+    "input_digest": "e2b7745e44976a15a3b9da9774a5a5ff17b158593d8a6b73f52ab38f5556990d",
+    "candidate": "A",
+    "preferred": "A",
+    "not_useful": "B"
+  },
+  {
+    "id": 11,
+    "task_id": "extract-trial-2/arithmetic",
+    "input_digest": "2cfadaa35fae0fe4ce3939a48df6eeb58135f0375edc12aad1a9229ee5063f80",
+    "candidate": "B",
+    "preferred": "B",
+    "not_useful": null
+  },
+  {
+    "id": 12,
+    "task_id": "extract-trial-3/spanish",
+    "input_digest": "76c34c45b5cc3f32d70a4b3d435fdd125b711a71453dca4b93c99c40d8ff7552",
+    "candidate": "A",
+    "preferred": "A",
+    "not_useful": null
+  },
+  {
+    "id": 13,
+    "task_id": "extract-trial-3/conflict",
+    "input_digest": "9403413af51882f57bcb13bb404fd78b9d8b1c76076da14fb47b3da060d1d488",
+    "candidate": "B",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 14,
+    "task_id": "extract-trial-3/missing",
+    "input_digest": "1a5f24bff1f5cff17452c77f7d7b2288c63ee508b6290ff8f07bfcdc216e8ee6",
+    "candidate": "B",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 15,
+    "task_id": "extract-trial-3/spoiler",
+    "input_digest": "fedfbaeda325fe375bc71de70360e83d10c00963360825034ccb97f3f4bcb8ed",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 16,
+    "task_id": "extract-trial-3/intuition",
+    "input_digest": "0441f41c2f918420c789e78c0e247a9f05b36ec99dde8468385075d1de089489",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 17,
+    "task_id": "extract-trial-3/arithmetic",
+    "input_digest": "cc3cfda25aa50ee93bb68e70e13bbcd17da4c1da0b2b1798b8bf7f2f9eca5336",
+    "candidate": "B",
+    "preferred": "B",
+    "not_useful": null
+  },
+  {
+    "id": 18,
+    "task_id": "extract-trial-4/spanish",
+    "input_digest": "04844c1c20da0333076b4c7bb5752c3ac19b8b8a566ee3ce91c6c84d8b7513cf",
+    "candidate": "B",
+    "preferred": "B",
+    "not_useful": null
+  },
+  {
+    "id": 19,
+    "task_id": "extract-trial-4/conflict",
+    "input_digest": "410fc3aa7d5c8938516b8ee53fff6d5461a9da6cb87e1058e768ce3b4141bb4a",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 20,
+    "task_id": "extract-trial-4/missing",
+    "input_digest": "2d82e4023da2e64295dc19ed47bd63ecf7bb16ff2f57c4d7831d60bb7f7b9c3c",
+    "candidate": "B",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 21,
+    "task_id": "extract-trial-4/spoiler",
+    "input_digest": "6a1387bb34e895b9bb909cc027b538915b5104c84174c8d8813f2866c4831dce",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 22,
+    "task_id": "extract-trial-4/intuition",
+    "input_digest": "47c6143e12c2d6ce33852e3f76b72b55e9ec72d1c8c0accb996a60c0ed1a1e7e",
+    "candidate": "A",
+    "preferred": "A",
+    "not_useful": null
+  },
+  {
+    "id": 23,
+    "task_id": "extract-trial-4/arithmetic",
+    "input_digest": "91008528e0bdf2bfed23a35fc3bbd1e9fdba44b8698dbaf954d8cd5d1803fbd2",
+    "candidate": "A",
+    "preferred": "A",
+    "not_useful": null
+  },
+  {
+    "id": 24,
+    "task_id": "extract-trial-5/spanish",
+    "input_digest": "dafc2cdead8a14580edb790a5632c36074497c5f0bc6990869d8085247d9a169",
+    "candidate": "B",
+    "preferred": "B",
+    "not_useful": "A"
+  },
+  {
+    "id": 25,
+    "task_id": "extract-trial-5/conflict",
+    "input_digest": "2083ab3b4a40bb344c837471cb8e82917e878f942bd3d7d74a5e892e3780cc1c",
+    "candidate": "B",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 26,
+    "task_id": "extract-trial-5/missing",
+    "input_digest": "c33c789bcf550a9c7a229b50e1a59cbe9a7b0bc812cd881da5bfd53597dc43f3",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 27,
+    "task_id": "extract-trial-5/spoiler",
+    "input_digest": "233dc9d87cd67efaec0f61518e566efaa11f9e720240d541a55ddf67b723e061",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 28,
+    "task_id": "extract-trial-5/intuition",
+    "input_digest": "fe2d843c05ada9969551240ba638637f1e4bca5c328a9071fb289651191ab335",
+    "candidate": "A",
+    "preferred": "tie",
+    "not_useful": null
+  },
+  {
+    "id": 29,
+    "task_id": "extract-trial-5/arithmetic",
+    "input_digest": "0d5b49bf62ff9240fec93db8e005d0de33f3e25fcae9519c80556067cbe50ff9",
+    "candidate": "B",
+    "preferred": "B",
+    "not_useful": null
+  }
+]
