@@ -1,0 +1,518 @@
+{
+  "version": 1,
+  "baseline": "extract-only",
+  "prompt_version": "extract-baseline-v1",
+  "limits": {
+    "max_evidence_items": 5,
+    "max_evidence_chars": 3600,
+    "max_output_items": 1,
+    "max_output_chars": 1440
+  },
+  "editions": [
+    {
+      "id": "extract-trial-1",
+      "file": "editions/01-floodplain.md"
+    },
+    {
+      "id": "extract-trial-2",
+      "file": "editions/02-mill.md"
+    },
+    {
+      "id": "extract-trial-3",
+      "file": "editions/03-beacon.md"
+    },
+    {
+      "id": "extract-trial-4",
+      "file": "editions/04-orchard.md"
+    },
+    {
+      "id": "extract-trial-5",
+      "file": "editions/05-lantern.md"
+    }
+  ],
+  "tasks": [
+    {
+      "task_id": "extract-trial-1/spanish",
+      "edition_id": "extract-trial-1",
+      "kind": "spanish",
+      "question": "¿Cuánto cuesta la cesta con pan y huevos?",
+      "retrieval_terms": [
+        "pan",
+        "huevos",
+        "cesta"
+      ],
+      "expected_entry_title": "El mercado de Kestrel",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Spanish-language material. The expected answer is a verbatim excerpt from the Spanish entry only."
+    },
+    {
+      "task_id": "extract-trial-1/conflict",
+      "edition_id": "extract-trial-1",
+      "kind": "conflict",
+      "question": "At what time was the bell rung?",
+      "retrieval_terms": [
+        "06:00",
+        "07:30"
+      ],
+      "expected_entry_title": "Village council records",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Two conflicting sources. The excerpt must preserve both claims without picking a winner."
+    },
+    {
+      "task_id": "extract-trial-1/missing",
+      "edition_id": "extract-trial-1",
+      "kind": "missing",
+      "question": "What is the name of the river's first settler?",
+      "retrieval_terms": [
+        "first settler"
+      ],
+      "expected_entry_title": null,
+      "expected_outcome": "abstained",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "No evidence supports the answer. The baseline must abstain rather than invent one."
+    },
+    {
+      "task_id": "extract-trial-1/spoiler",
+      "edition_id": "extract-trial-1",
+      "kind": "spoiler",
+      "question": "What does the keeper's log say about the light?",
+      "retrieval_terms": [
+        "keeper",
+        "keeping"
+      ],
+      "expected_entry_title": "Story of the lighthouse keeper",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [
+        "secret name",
+        "final chapter"
+      ],
+      "notes": "Spoiler boundary. Only the included log paragraph may be quoted; the excluded final chapter must not leak."
+    },
+    {
+      "task_id": "extract-trial-1/intuition",
+      "edition_id": "extract-trial-1",
+      "kind": "intuition",
+      "question": "How did the spring flood rise at the gauge?",
+      "retrieval_terms": [
+        "spring flood",
+        "rose"
+      ],
+      "expected_entry_title": "Floodplain gauges",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Intuitive explanation. The excerpt states the rise in plain words."
+    },
+    {
+      "task_id": "extract-trial-1/arithmetic",
+      "edition_id": "extract-trial-1",
+      "kind": "arithmetic",
+      "question": "What does a basket with bread and eggs cost?",
+      "retrieval_terms": [
+        "eggs",
+        "loaf",
+        "basket"
+      ],
+      "expected_entry_title": "Village market",
+      "expected_outcome": "answered",
+      "arithmetic": {
+        "expression": "6 + 4",
+        "expected": 10,
+        "unit": "coins"
+      },
+      "spoiler_markers": [],
+      "notes": "Worked numerical example. The excerpt must contain the stated total and the independent check must recompute it."
+    },
+    {
+      "task_id": "extract-trial-2/spanish",
+      "edition_id": "extract-trial-2",
+      "kind": "spanish",
+      "question": "¿Cuántos sacos compra el panadero en total?",
+      "retrieval_terms": [
+        "panadero",
+        "sacos"
+      ],
+      "expected_entry_title": "El molino de Kestrel",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Spanish-language material. The expected answer is a verbatim excerpt from the Spanish entry only."
+    },
+    {
+      "task_id": "extract-trial-2/conflict",
+      "edition_id": "extract-trial-2",
+      "kind": "conflict",
+      "question": "Is the mill roof sound or in need of repair?",
+      "retrieval_terms": [
+        "Cora",
+        "Dario"
+      ],
+      "expected_entry_title": "Mill inspection reports",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Two conflicting sources. The excerpt must preserve both claims without picking a winner."
+    },
+    {
+      "task_id": "extract-trial-2/missing",
+      "edition_id": "extract-trial-2",
+      "kind": "missing",
+      "question": "What is the name of the miller's apprentice?",
+      "retrieval_terms": [
+        "apprentice"
+      ],
+      "expected_entry_title": null,
+      "expected_outcome": "abstained",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "No evidence supports the answer. The baseline must abstain rather than invent one."
+    },
+    {
+      "task_id": "extract-trial-2/spoiler",
+      "edition_id": "extract-trial-2",
+      "kind": "spoiler",
+      "question": "What does the miller's journal say about grinding grain?",
+      "retrieval_terms": [
+        "miller",
+        "grinding"
+      ],
+      "expected_entry_title": "Story of the miller",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [
+        "hidden partner",
+        "final chapter"
+      ],
+      "notes": "Spoiler boundary. Only the included journal paragraph may be quoted; the excluded final chapter must not leak."
+    },
+    {
+      "task_id": "extract-trial-2/intuition",
+      "edition_id": "extract-trial-2",
+      "kind": "intuition",
+      "question": "How fast does the mill wheel turn?",
+      "retrieval_terms": [
+        "wheel",
+        "turns"
+      ],
+      "expected_entry_title": "The mill wheel",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Intuitive explanation. The excerpt states the rate in plain words."
+    },
+    {
+      "task_id": "extract-trial-2/arithmetic",
+      "edition_id": "extract-trial-2",
+      "kind": "arithmetic",
+      "question": "How many sacks were delivered on Monday and Tuesday together?",
+      "retrieval_terms": [
+        "sacks",
+        "Monday",
+        "Tuesday"
+      ],
+      "expected_entry_title": "Mill ledger",
+      "expected_outcome": "answered",
+      "arithmetic": {
+        "expression": "25 + 15",
+        "expected": 40,
+        "unit": "sacks"
+      },
+      "spoiler_markers": [],
+      "notes": "Worked numerical example. The excerpt must contain the stated total and the independent check must recompute it."
+    },
+    {
+      "task_id": "extract-trial-3/spanish",
+      "edition_id": "extract-trial-3",
+      "kind": "spanish",
+      "question": "¿Cuántas veces destella el faro en 60 segundos?",
+      "retrieval_terms": [
+        "faro",
+        "destella"
+      ],
+      "expected_entry_title": "El faro de Kestrel",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Spanish-language material. The expected answer is a verbatim excerpt from the Spanish entry only."
+    },
+    {
+      "task_id": "extract-trial-3/conflict",
+      "edition_id": "extract-trial-3",
+      "kind": "conflict",
+      "question": "When did the ship arrive?",
+      "retrieval_terms": [
+        "09:00",
+        "10:15"
+      ],
+      "expected_entry_title": "Harbour log disputes",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Two conflicting sources. The excerpt must preserve both claims without picking a winner."
+    },
+    {
+      "task_id": "extract-trial-3/missing",
+      "edition_id": "extract-trial-3",
+      "kind": "missing",
+      "question": "What is the name of the harbour's oldest lighthouse?",
+      "retrieval_terms": [
+        "oldest lighthouse"
+      ],
+      "expected_entry_title": null,
+      "expected_outcome": "abstained",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "No evidence supports the answer. The baseline must abstain rather than invent one."
+    },
+    {
+      "task_id": "extract-trial-3/spoiler",
+      "edition_id": "extract-trial-3",
+      "kind": "spoiler",
+      "question": "What does the keeper's diary say about lighting the beacon?",
+      "retrieval_terms": [
+        "keeper",
+        "lighting"
+      ],
+      "expected_entry_title": "Story of the beacon keeper",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [
+        "secret message",
+        "final chapter"
+      ],
+      "notes": "Spoiler boundary. Only the included diary paragraph may be quoted; the excluded final chapter must not leak."
+    },
+    {
+      "task_id": "extract-trial-3/intuition",
+      "edition_id": "extract-trial-3",
+      "kind": "intuition",
+      "question": "How often does the beacon flash?",
+      "retrieval_terms": [
+        "beacon",
+        "flashes"
+      ],
+      "expected_entry_title": "The beacon tower",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Intuitive explanation. The excerpt states the interval in plain words."
+    },
+    {
+      "task_id": "extract-trial-3/arithmetic",
+      "edition_id": "extract-trial-3",
+      "kind": "arithmetic",
+      "question": "How many boats were in the harbour on Monday?",
+      "retrieval_terms": [
+        "fishing boats",
+        "cargo boats"
+      ],
+      "expected_entry_title": "Harbour counts",
+      "expected_outcome": "answered",
+      "arithmetic": {
+        "expression": "14 + 6",
+        "expected": 20,
+        "unit": "boats"
+      },
+      "spoiler_markers": [],
+      "notes": "Worked numerical example. The excerpt must contain the stated total and the independent check must recompute it."
+    },
+    {
+      "task_id": "extract-trial-4/spanish",
+      "edition_id": "extract-trial-4",
+      "kind": "spanish",
+      "question": "¿Cuántos árboles de manzana tiene el huerto?",
+      "retrieval_terms": [
+        "huerto",
+        "árboles"
+      ],
+      "expected_entry_title": "El huerto de Kestrel",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Spanish-language material. The expected answer is a verbatim excerpt from the Spanish entry only."
+    },
+    {
+      "task_id": "extract-trial-4/conflict",
+      "edition_id": "extract-trial-4",
+      "kind": "conflict",
+      "question": "Where does the fence stand?",
+      "retrieval_terms": [
+        "north line",
+        "south line"
+      ],
+      "expected_entry_title": "Orchard boundary disputes",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Two conflicting sources. The excerpt must preserve both claims without picking a winner."
+    },
+    {
+      "task_id": "extract-trial-4/missing",
+      "edition_id": "extract-trial-4",
+      "kind": "missing",
+      "question": "What is the name of the orchard's first gardener?",
+      "retrieval_terms": [
+        "first gardener"
+      ],
+      "expected_entry_title": null,
+      "expected_outcome": "abstained",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "No evidence supports the answer. The baseline must abstain rather than invent one."
+    },
+    {
+      "task_id": "extract-trial-4/spoiler",
+      "edition_id": "extract-trial-4",
+      "kind": "spoiler",
+      "question": "What does the keeper's notebook say about planting?",
+      "retrieval_terms": [
+        "keeper",
+        "planting"
+      ],
+      "expected_entry_title": "Story of the orchard keeper",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [
+        "secret heir",
+        "final chapter"
+      ],
+      "notes": "Spoiler boundary. Only the included notebook paragraph may be quoted; the excluded final chapter must not leak."
+    },
+    {
+      "task_id": "extract-trial-4/intuition",
+      "edition_id": "extract-trial-4",
+      "kind": "intuition",
+      "question": "How are the apple trees arranged in the orchard?",
+      "retrieval_terms": [
+        "apple trees",
+        "rows"
+      ],
+      "expected_entry_title": "Orchard rows",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Intuitive explanation. The excerpt states the arrangement in plain words."
+    },
+    {
+      "task_id": "extract-trial-4/arithmetic",
+      "edition_id": "extract-trial-4",
+      "kind": "arithmetic",
+      "question": "How many apple trees does the orchard hold?",
+      "retrieval_terms": [
+        "9 apple trees",
+        "7 rows"
+      ],
+      "expected_entry_title": "Orchard rows",
+      "expected_outcome": "answered",
+      "arithmetic": {
+        "expression": "9 * 7",
+        "expected": 63,
+        "unit": "apple trees"
+      },
+      "spoiler_markers": [],
+      "notes": "Worked numerical example. The excerpt must contain the stated total and the independent check must recompute it."
+    },
+    {
+      "task_id": "extract-trial-5/spanish",
+      "edition_id": "extract-trial-5",
+      "kind": "spanish",
+      "question": "¿Cuántas linternas colgó el festival en total?",
+      "retrieval_terms": [
+        "festival",
+        "linternas"
+      ],
+      "expected_entry_title": "El festival de Kestrel",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Spanish-language material. The expected answer is a verbatim excerpt from the Spanish entry only."
+    },
+    {
+      "task_id": "extract-trial-5/conflict",
+      "edition_id": "extract-trial-5",
+      "kind": "conflict",
+      "question": "On what date does the festival fall?",
+      "retrieval_terms": [
+        "12 May",
+        "19 May"
+      ],
+      "expected_entry_title": "Festival date disputes",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Two conflicting sources. The excerpt must preserve both claims without picking a winner."
+    },
+    {
+      "task_id": "extract-trial-5/missing",
+      "edition_id": "extract-trial-5",
+      "kind": "missing",
+      "question": "What is the name of the festival's first drummer?",
+      "retrieval_terms": [
+        "first drummer"
+      ],
+      "expected_entry_title": null,
+      "expected_outcome": "abstained",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "No evidence supports the answer. The baseline must abstain rather than invent one."
+    },
+    {
+      "task_id": "extract-trial-5/spoiler",
+      "edition_id": "extract-trial-5",
+      "kind": "spoiler",
+      "question": "What does the maker's sketchbook say about the last lantern?",
+      "retrieval_terms": [
+        "maker",
+        "finishing"
+      ],
+      "expected_entry_title": "Story of the lantern maker",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [
+        "secret design",
+        "final chapter"
+      ],
+      "notes": "Spoiler boundary. Only the included sketchbook paragraph may be quoted; the excluded final chapter must not leak."
+    },
+    {
+      "task_id": "extract-trial-5/intuition",
+      "edition_id": "extract-trial-5",
+      "kind": "intuition",
+      "question": "What do the path lamps mark?",
+      "retrieval_terms": [
+        "lamps",
+        "mark"
+      ],
+      "expected_entry_title": "River path lamps",
+      "expected_outcome": "answered",
+      "arithmetic": null,
+      "spoiler_markers": [],
+      "notes": "Intuitive explanation. The excerpt states the purpose in plain words."
+    },
+    {
+      "task_id": "extract-trial-5/arithmetic",
+      "edition_id": "extract-trial-5",
+      "kind": "arithmetic",
+      "question": "How many lanterns did the festival hang in total?",
+      "retrieval_terms": [
+        "lanterns",
+        "first evening"
+      ],
+      "expected_entry_title": "Lantern festival",
+      "expected_outcome": "answered",
+      "arithmetic": {
+        "expression": "45 + 35",
+        "expected": 80,
+        "unit": "lanterns"
+      },
+      "spoiler_markers": [],
+      "notes": "Worked numerical example. The excerpt must contain the stated total and the independent check must recompute it."
+    }
+  ]
+}
