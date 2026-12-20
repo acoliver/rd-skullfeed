@@ -264,10 +264,59 @@ fn append_provider_results(
 }
 
 fn query_terms(query: &str) -> Vec<String> {
+    // Keep keyword searches literal. Only discard grammatical scaffolding in questions.
+    let question = query.trim_end().ends_with('?');
     query
         .split_whitespace()
+        .map(|word| {
+            if question {
+                word.trim_matches(['?', '¿', ','])
+            } else {
+                word
+            }
+        })
         .map(str::to_lowercase)
         .filter(|term| !term.is_empty())
+        .filter(|term| {
+            !question
+                || !matches!(
+                    term.as_str(),
+                    "how"
+                        | "many"
+                        | "much"
+                        | "what"
+                        | "which"
+                        | "who"
+                        | "where"
+                        | "when"
+                        | "does"
+                        | "do"
+                        | "did"
+                        | "is"
+                        | "are"
+                        | "was"
+                        | "were"
+                        | "the"
+                        | "a"
+                        | "an"
+                        | "qué"
+                        | "cuánto"
+                        | "cuánta"
+                        | "cuántos"
+                        | "cuántas"
+                        | "cómo"
+                        | "dónde"
+                        | "cuándo"
+                        | "el"
+                        | "la"
+                        | "los"
+                        | "las"
+                        | "un"
+                        | "una"
+                        | "es"
+                        | "son"
+                )
+        })
         .collect()
 }
 

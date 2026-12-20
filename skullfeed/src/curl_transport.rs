@@ -11,14 +11,35 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(25);
-const CURL_MAX_TIME_SECONDS: &str = "20";
-const CURL_CONNECT_TIMEOUT_SECONDS: &str = "5";
+pub(crate) const CURL_MAX_TIME_SECONDS: &str = "20";
+pub(crate) const CURL_CONNECT_TIMEOUT_SECONDS: &str = "5";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_REQUEST_BYTES: usize = 16_384;
-const WRITE_OUT_LIMIT: usize = 1_024;
+pub(crate) const WRITE_OUT_LIMIT: usize = 1_024;
 const STDERR_BUFFER_LIMIT: usize = 4_096;
 const RESPONSE_MARKER: &[u8] = b"\n__SKULLFEED_CURL_META_V1__\n";
 const WRITE_OUT_FORMAT: &str = "\\n__SKULLFEED_CURL_META_V1__\\n%{http_code}\\n%{content_type}\\n%header{date}\\n%header{retry-after}\\n";
+
+/// Outcome of one bounded subprocess execution.
+///
+/// Cancellation is reported distinctly from every other failure so callers
+/// can preserve it instead of collapsing it into an unavailable outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundedCurlOutcome {
+    Cancelled,
+    TooLarge,
+    Unavailable,
+}
+
+/// Raw result of one bounded `curl` subprocess.
+///
+/// `output` is the bounded stdout, capped at the requested output limit.
+/// Callers parse the trailing write-out metadata and discard stderr.
+pub(crate) struct BoundedCurlResult {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) output: Vec<u8>,
+    pub(crate) stdin_written: bool,
+}
 
 /// A desktop-only anonymous transport using the system `curl` executable.
 pub struct CurlMcpTransport {
@@ -116,93 +137,131 @@ impl McpTransport for CurlMcpTransport {
         let output_limit = response_limit
             .checked_add(WRITE_OUT_LIMIT)
             .ok_or(McpTransportError::Unavailable)?;
-        let deadline = Instant::now()
-            .checked_add(self.deadline)
-            .ok_or(McpTransportError::Unavailable)?;
-        let mut child = ChildGuard::spawn(self.command(response_limit))?;
-        let stdin = child
-            .child
-            .stdin
-            .take()
-            .ok_or(McpTransportError::Unavailable)?;
-        let stdout = child
-            .child
-            .stdout
-            .take()
-            .ok_or(McpTransportError::Unavailable)?;
-        let stderr = child
-            .child
-            .stderr
-            .take()
-            .ok_or(McpTransportError::Unavailable)?;
-
-        let response_too_large = Arc::new(AtomicBool::new(false));
-        let stdout_too_large = Arc::clone(&response_too_large);
-        let stdout_reader =
-            thread::spawn(move || read_bounded(stdout, output_limit, &stdout_too_large));
-        let stderr_reader = thread::spawn(move || drain_bounded(stderr, STDERR_BUFFER_LIMIT));
-        let request = body.to_vec();
-        let stdin_writer = thread::spawn(move || {
-            let mut stdin = stdin;
-            stdin.write_all(&request)
-        });
-
-        let status = loop {
-            if cancellation.is_cancelled() {
-                child.stop();
-                break Err(McpTransportError::Cancelled);
-            }
-            if response_too_large.load(Ordering::SeqCst) {
-                child.stop();
-                break Err(McpTransportError::ResponseTooLarge);
-            }
-            if Instant::now() >= deadline {
-                child.stop();
-                break Err(McpTransportError::Unavailable);
-            }
-            match child.child.try_wait() {
-                Ok(Some(status)) => {
-                    child.reaped = true;
-                    break Ok(status);
-                }
-                Ok(None) => thread::sleep(POLL_INTERVAL),
-                Err(_) => {
-                    child.stop();
-                    break Err(McpTransportError::Unavailable);
-                }
-            }
-        };
-
-        let output = stdout_reader
-            .join()
-            .map_err(|_| McpTransportError::Unavailable)?
-            .map_err(|_| McpTransportError::Unavailable)?;
-        let _diagnostic = stderr_reader
-            .join()
-            .map_err(|_| McpTransportError::Unavailable)?
-            .map_err(|_| McpTransportError::Unavailable)?;
-        let write_result = stdin_writer
-            .join()
-            .map_err(|_| McpTransportError::Unavailable)?;
-        if cancellation.is_cancelled() {
-            return Err(McpTransportError::Cancelled);
-        }
-        let status = status?;
-        if response_too_large.load(Ordering::SeqCst) {
-            return Err(McpTransportError::ResponseTooLarge);
-        }
-        if !status.success() {
-            return Err(if status.code() == Some(63) {
+        let result = run_bounded_curl(
+            self.command(response_limit),
+            body,
+            output_limit,
+            self.deadline,
+            cancellation,
+        )
+        .map_err(|outcome| match outcome {
+            BoundedCurlOutcome::Cancelled => McpTransportError::Cancelled,
+            BoundedCurlOutcome::TooLarge => McpTransportError::ResponseTooLarge,
+            BoundedCurlOutcome::Unavailable => McpTransportError::Unavailable,
+        })?;
+        if !result.status.success() {
+            return Err(if result.status.code() == Some(63) {
                 McpTransportError::ResponseTooLarge
             } else {
                 McpTransportError::Unavailable
             });
         }
-        if write_result.is_err() {
+        if !result.stdin_written {
             return Err(McpTransportError::Unavailable);
         }
-        parse_wire_response(&output, response_limit)
+        parse_wire_response(&result.output, response_limit)
     }
+}
+
+/// Runs one `curl` subprocess with piped stdin/stdout/stderr and a deadline.
+///
+/// The command must already be fully configured, including piped stdio and a
+/// cleared environment. Stdin is written on its own thread while stdout is
+/// read under `output_limit`; stderr is drained and discarded. Cancellation
+/// observed midflight kills and reaps the child and reports
+/// [`BoundedCurlOutcome::Cancelled`]. Stdout that exceeds the limit also
+/// kills and reaps the child. Callers inspect the exit status and stdin
+/// result and parse the wire response themselves.
+pub(crate) fn run_bounded_curl(
+    command: Command,
+    request: &[u8],
+    output_limit: usize,
+    deadline: Duration,
+    cancellation: &dyn Cancellation,
+) -> Result<BoundedCurlResult, BoundedCurlOutcome> {
+    if cancellation.is_cancelled() {
+        return Err(BoundedCurlOutcome::Cancelled);
+    }
+    let deadline = Instant::now()
+        .checked_add(deadline)
+        .ok_or(BoundedCurlOutcome::Unavailable)?;
+    let mut child = ChildGuard::spawn(command)?;
+    let stdin = child
+        .child
+        .stdin
+        .take()
+        .ok_or(BoundedCurlOutcome::Unavailable)?;
+    let stdout = child
+        .child
+        .stdout
+        .take()
+        .ok_or(BoundedCurlOutcome::Unavailable)?;
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .ok_or(BoundedCurlOutcome::Unavailable)?;
+
+    let response_too_large = Arc::new(AtomicBool::new(false));
+    let stdout_too_large = Arc::clone(&response_too_large);
+    let stdout_reader =
+        thread::spawn(move || read_bounded(stdout, output_limit, &stdout_too_large));
+    let stderr_reader = thread::spawn(move || drain_bounded(stderr, STDERR_BUFFER_LIMIT));
+    let request = request.to_vec();
+    let stdin_writer = thread::spawn(move || {
+        let mut stdin = stdin;
+        stdin.write_all(&request)
+    });
+
+    let status = loop {
+        if cancellation.is_cancelled() {
+            child.stop();
+            break Err(BoundedCurlOutcome::Cancelled);
+        }
+        if response_too_large.load(Ordering::SeqCst) {
+            child.stop();
+            break Err(BoundedCurlOutcome::TooLarge);
+        }
+        if Instant::now() >= deadline {
+            child.stop();
+            break Err(BoundedCurlOutcome::Unavailable);
+        }
+        match child.child.try_wait() {
+            Ok(Some(status)) => {
+                child.reaped = true;
+                break Ok(status);
+            }
+            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Err(_) => {
+                child.stop();
+                break Err(BoundedCurlOutcome::Unavailable);
+            }
+        }
+    };
+
+    let output = stdout_reader
+        .join()
+        .map_err(|_| BoundedCurlOutcome::Unavailable)?
+        .map_err(|_| BoundedCurlOutcome::Unavailable)?;
+    let _diagnostic = stderr_reader
+        .join()
+        .map_err(|_| BoundedCurlOutcome::Unavailable)?
+        .map_err(|_| BoundedCurlOutcome::Unavailable)?;
+    let write_result = stdin_writer
+        .join()
+        .map_err(|_| BoundedCurlOutcome::Unavailable)?;
+    if cancellation.is_cancelled() {
+        return Err(BoundedCurlOutcome::Cancelled);
+    }
+    let status = status?;
+    if response_too_large.load(Ordering::SeqCst) {
+        return Err(BoundedCurlOutcome::TooLarge);
+    }
+    Ok(BoundedCurlResult {
+        status,
+        output,
+        stdin_written: write_result.is_ok(),
+    })
 }
 
 struct ChildGuard {
@@ -211,10 +270,10 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
-    fn spawn(mut command: Command) -> Result<Self, McpTransportError> {
+    fn spawn(mut command: Command) -> Result<Self, BoundedCurlOutcome> {
         let child = command
             .spawn()
-            .map_err(|_| McpTransportError::Unavailable)?;
+            .map_err(|_| BoundedCurlOutcome::Unavailable)?;
         Ok(Self {
             child,
             reaped: false,
@@ -236,7 +295,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn read_bounded(
+pub(crate) fn read_bounded(
     mut reader: impl Read,
     limit: usize,
     too_large: &AtomicBool,
@@ -271,27 +330,35 @@ fn drain_bounded(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     }
 }
 
+pub(crate) fn split_wire_response<'a>(
+    output: &'a [u8],
+    marker: &'a [u8],
+    response_limit: usize,
+) -> Result<(&'a [u8], Vec<&'a str>), BoundedCurlOutcome> {
+    let marker_index = output
+        .windows(marker.len())
+        .rposition(|window| window == marker)
+        .ok_or(BoundedCurlOutcome::Unavailable)?;
+    let body = &output[..marker_index];
+    if body.len() > response_limit {
+        return Err(BoundedCurlOutcome::TooLarge);
+    }
+    let metadata = &output[marker_index + marker.len()..];
+    let metadata = std::str::from_utf8(metadata).map_err(|_| BoundedCurlOutcome::Unavailable)?;
+    Ok((body, metadata.split_terminator('\n').collect()))
+}
+
 fn parse_wire_response(
     output: &[u8],
     response_limit: usize,
 ) -> Result<McpTransportResponse, McpTransportError> {
-    let marker_index = output
-        .windows(RESPONSE_MARKER.len())
-        .rposition(|window| window == RESPONSE_MARKER)
-        .ok_or({
-            if output.len() > response_limit {
-                McpTransportError::ResponseTooLarge
-            } else {
-                McpTransportError::Unavailable
+    let (body, fields) =
+        split_wire_response(output, RESPONSE_MARKER, response_limit).map_err(|outcome| {
+            match outcome {
+                BoundedCurlOutcome::TooLarge => McpTransportError::ResponseTooLarge,
+                _ => McpTransportError::Unavailable,
             }
         })?;
-    let body = &output[..marker_index];
-    if body.len() > response_limit {
-        return Err(McpTransportError::ResponseTooLarge);
-    }
-    let metadata = &output[marker_index + RESPONSE_MARKER.len()..];
-    let metadata = std::str::from_utf8(metadata).map_err(|_| McpTransportError::Unavailable)?;
-    let fields = metadata.split_terminator('\n').collect::<Vec<_>>();
     if fields.len() != 4 {
         return Err(McpTransportError::Unavailable);
     }

@@ -25,3 +25,15 @@ This command sends the supplied query (1–1000 characters) to Exa's public host
 Install system curl 7.84 or newer with HTTPS. The command disables curl configuration, credentials, proxies and redirects. Each invocation initializes MCP, discovers the search tool and requests up to five results once. Each POST has a 20-second curl timeout and a 1 MiB response cap. There are no automatic retries or paid fallback. Throttling (including any reported retry delay) and unavailability go to stderr with a nonzero exit status.
 
 Stdout is JSON with `status` (`results` or `no_evidence`) and `excerpts`. Each excerpt includes the provider, canonical URL, retrieval time when available, and up to 360 characters of provider text. These are search snippets, not verified source quotations or generated answers.
+
+## Draft an answer from imported editions (desktop)
+
+Point Skullfeed at an OpenAI-compatible chat service you trust. Set the port and model name to match your service. If it requires authentication, supply `SKULLFEED_MODEL_TOKEN` through your runtime environment.
+
+```sh
+SKULLFEED_MODEL_PORT=8330 SKULLFEED_MODEL=glimmer-1.5 skullfeed --draft "daily rainfall"
+```
+
+`--draft` sends the question and up to five matching passages to `http://127.0.0.1:<port>/v1/chat/completions` using system curl. A tunnel can forward that data to a remote machine. Use `--research` to keep everything offline. If local search finds nothing, Skullfeed prints `no_evidence` without contacting the service.
+
+The JSON output separates generated prose (`draft`, `verified: false`) from the passages Skullfeed looked up by citation index (`evidence`). Check whether those passages support the answer before using it. The model can abstain. An incomplete response or invalid citation fails the command. Skullfeed does not publish or save the draft.
