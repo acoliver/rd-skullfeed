@@ -11,7 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "Usage:\n  skullfeed --import FILE\n  skullfeed --export FILE\n  skullfeed --inbox DIR\n  skullfeed --research QUERY\n  skullfeed --help";
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+use skullfeed::curl_transport::CurlMcpTransport;
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+use skullfeed::hosted_search::ExaMcpSearchProvider;
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+use skullfeed::research::{ProviderResponse, SearchProvider, MAX_RESULTS};
+
+const USAGE: &str = "Usage:\n  skullfeed --import FILE\n  skullfeed --export FILE\n  skullfeed --inbox DIR\n  skullfeed --research QUERY\n  skullfeed --web-search QUERY\n  skullfeed --help";
 const JOB_LEASE_MILLIS: i64 = 60_000;
 const JOB_MAX_ATTEMPTS: u32 = 3;
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
@@ -24,13 +31,23 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         println!("{USAGE}");
         return Ok(());
     }
-    if command == "--research" {
+    if matches!(command, "--research" | "--web-search") {
         if arguments.len() != 2 {
             return Err(usage_error());
         }
         let query = arguments[1]
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "query must be UTF-8"))?;
+        if command == "--web-search" {
+            #[cfg(all(feature = "desktop", not(target_os = "android")))]
+            return web_search(
+                query,
+                &ExaMcpSearchProvider::new(&CurlMcpTransport::new()),
+                io::stdout().lock(),
+            );
+            #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
+            return Err(io::Error::other("web search requires the desktop build").into());
+        }
         return run_research(query);
     }
     if arguments.len() != 2 || !matches!(command, "--import" | "--export" | "--inbox") {
@@ -45,6 +62,45 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         "--inbox" => import_inbox(&mut store, path),
         _ => Err(usage_error()),
     }
+}
+
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+fn web_search(
+    query: &str,
+    provider: &dyn SearchProvider,
+    mut output: impl Write,
+) -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 1000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "web query must contain 1 to 1000 characters",
+        )
+        .into());
+    }
+    let response = match provider.search(query, MAX_RESULTS.min(5), &NeverCancelled) {
+        ProviderResponse::Results(items) => {
+            let excerpts: Vec<_> = items.into_iter().take(5).map(|item| json!({
+                "provider": item.provider, "canonical_url": item.canonical_url,
+                "retrieved_at": item.retrieved_at, "excerpt": item.excerpt.chars().take(skullfeed::research::MAX_EXCERPT_CHARS).collect::<String>()
+            })).collect();
+            json!({"status":"results", "excerpts":excerpts})
+        }
+        ProviderResponse::Empty => json!({"status":"no_evidence", "excerpts":[]}),
+        ProviderResponse::Throttled { retry_after } => {
+            let delay = retry_after.map_or_else(String::new, |d| {
+                format!("; retry after {} seconds", d.as_secs())
+            });
+            return Err(io::Error::other(format!("web search throttled{delay}")).into());
+        }
+        ProviderResponse::Cancelled => return Err(io::Error::other("web search cancelled").into()),
+        ProviderResponse::Unavailable => {
+            return Err(io::Error::other("web search unavailable").into())
+        }
+    };
+    writeln!(output, "{response}")?;
+    Ok(())
 }
 
 fn usage_error() -> Box<dyn Error> {
@@ -464,4 +520,69 @@ fn ensure_private_directory(path: &Path) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "desktop", not(target_os = "android")))]
+mod web_tests {
+    use super::{web_search, ProviderResponse, SearchProvider};
+    use skullfeed::research::{Cancellation, ProviderExcerpt};
+    use std::time::Duration;
+
+    struct Replay(ProviderResponse);
+    impl SearchProvider for Replay {
+        fn search(&self, query: &str, limit: usize, _: &dyn Cancellation) -> ProviderResponse {
+            assert_eq!(query, "focused question");
+            assert_eq!(limit, 5);
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn web_output_preserves_attribution_and_bounds_unicode() {
+        let item = ProviderExcerpt {
+            excerpt: "ñ".repeat(400),
+            canonical_url: "https://example.test/report".into(),
+            retrieved_at: None,
+            provider: "fixture".into(),
+        };
+        let mut out = Vec::new();
+        web_search(
+            " focused question ",
+            &Replay(ProviderResponse::Results(vec![item; 6])),
+            &mut out,
+        )
+        .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(result["status"], "results");
+        let items = result["excerpts"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0]["excerpt"], "ñ".repeat(360));
+        assert_eq!(items[0]["canonical_url"], "https://example.test/report");
+        assert_eq!(items[0]["provider"], "fixture");
+    }
+
+    #[test]
+    fn empty_evidence_is_distinct_from_invalid_input_and_provider_failure() {
+        let mut out = Vec::new();
+        let empty = Replay(ProviderResponse::Empty);
+        assert!(web_search(" ", &empty, &mut out).is_err());
+        assert!(web_search(&"a".repeat(1001), &empty, &mut out).is_err());
+        for (response, message) in [
+            (ProviderResponse::Unavailable, "unavailable"),
+            (
+                ProviderResponse::Throttled {
+                    retry_after: Some(Duration::from_secs(13)),
+                },
+                "retry after 13 seconds",
+            ),
+            (ProviderResponse::Cancelled, "cancelled"),
+        ] {
+            let err = web_search("focused question", &Replay(response), &mut out).unwrap_err();
+            assert!(err.to_string().contains(message));
+        }
+        assert_eq!(out, Vec::<u8>::new());
+        web_search("focused question", &empty, &mut out).unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(result["status"], "no_evidence");
+    }
 }
