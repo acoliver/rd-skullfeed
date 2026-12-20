@@ -47,6 +47,15 @@ Combine B and C after their independent checks. Build one entry with verifiable 
 
 ## Model trial and release decision
 
+Run the extract-only comparison from the workspace root:
+
+```sh
+cargo run --offline --locked -p skullfeed --example extract_baseline > extract-baseline.json
+cargo test --offline --locked -p skullfeed --test extract_baseline
+```
+
+The [synthetic tasks](../skullfeed/fixtures/extract-baseline/tasks.json) use local retrieval terms chosen for each task. The runner records the ordered evidence, attribution, input digests and cited byte ranges. The test pins the combined input digest so a retrieval change requires review before comparing runs. Keep expected outcomes, arithmetic references and spoiler markers out of model prompts. The baseline quotes text for 25 tasks and abstains on five empty evidence sets. Those counts measure execution, not answer quality. The arithmetic passages already include the totals.
+
 Use five permissioned or synthetic editions, six tasks per edition. Hold evidence, output limits and prompts constant. Include Spanish-language material, two conflicting sources, a missing answer, a spoiler trap, an intuitive explanation and a worked numerical example per edition. Separate source discovery quality from generation quality by freezing the evidence for generation. Do not treat the reference prose as ground truth.
 
 1. Compare the small candidates listed in [the architecture](architecture.md#model-selection-and-scheduling) on the actual phone. Compare a larger candidate and the remote baseline on identical tasks. Include a deterministic extract-only baseline. Avoid loading multiple models simultaneously.
