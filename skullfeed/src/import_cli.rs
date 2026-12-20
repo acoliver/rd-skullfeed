@@ -16,9 +16,11 @@ use skullfeed::curl_transport::CurlMcpTransport;
 #[cfg(all(feature = "desktop", not(target_os = "android")))]
 use skullfeed::hosted_search::ExaMcpSearchProvider;
 #[cfg(all(feature = "desktop", not(target_os = "android")))]
+use skullfeed::local_drafts::{run_draft, write_draft, CurlDraftTransport, ModelConfig};
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
 use skullfeed::research::{ProviderResponse, SearchProvider, MAX_RESULTS};
 
-const USAGE: &str = "Usage:\n  skullfeed --import FILE\n  skullfeed --export FILE\n  skullfeed --inbox DIR\n  skullfeed --research QUERY\n  skullfeed --web-search QUERY\n  skullfeed --help";
+const USAGE: &str = "Usage:\n  skullfeed --import FILE\n  skullfeed --export FILE\n  skullfeed --inbox DIR\n  skullfeed --research QUERY\n  skullfeed --web-search QUERY\n  skullfeed --draft QUERY\n  skullfeed --help";
 const JOB_LEASE_MILLIS: i64 = 60_000;
 const JOB_MAX_ATTEMPTS: u32 = 3;
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
@@ -31,7 +33,7 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         println!("{USAGE}");
         return Ok(());
     }
-    if matches!(command, "--research" | "--web-search") {
+    if matches!(command, "--research" | "--web-search" | "--draft") {
         if arguments.len() != 2 {
             return Err(usage_error());
         }
@@ -47,6 +49,12 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
             );
             #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
             return Err(io::Error::other("web search requires the desktop build").into());
+        }
+        if command == "--draft" {
+            #[cfg(all(feature = "desktop", not(target_os = "android")))]
+            return run_draft_cli(query);
+            #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
+            return Err(io::Error::other("drafts require the desktop build").into());
         }
         return run_research(query);
     }
@@ -100,6 +108,30 @@ fn web_search(
         }
     };
     writeln!(output, "{response}")?;
+    Ok(())
+}
+
+/// Explicit local draft generation: retrieve locally, then make at most one
+/// loopback model call with bounded retrieved passages only.
+///
+/// No model call happens when retrieval finds nothing, the query is invalid,
+/// or the required model configuration is missing. Drafts are printed only,
+/// never published or staged.
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+fn run_draft_cli(query: &str) -> Result<(), Box<dyn Error>> {
+    let config = ModelConfig::from_env()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let store = open_store()?;
+    let entries = store.entries()?;
+    let status = run_draft(
+        query,
+        &entries,
+        &config,
+        &CurlDraftTransport::new(),
+        &NeverCancelled,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    write_draft(query, status, io::stdout().lock())?;
     Ok(())
 }
 

@@ -3,6 +3,8 @@ pub use reader_core as data;
 pub mod curl_transport;
 pub mod hosted_search;
 pub mod inference;
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+pub mod local_drafts;
 pub mod research;
 pub mod worker;
 
