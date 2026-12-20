@@ -398,3 +398,24 @@ fn caps_requested_and_returned_result_counts() {
         MAX_RESULTS
     );
 }
+
+#[test]
+fn hosted_highlights_are_evidence_not_empty_results() {
+    let transport = ReplayTransport::new(vec![
+        initialize_reply(),
+        initialized_notification_reply(),
+        tools_reply(&json!([enabled_tool()])),
+        json_response(
+            3,
+            &json!({"content":[{"type":"text","text":"Title: Orbit\nURL: https://example.test/orbit\nPublished: N/A\nAuthor: N/A\nHighlights:\nOne year.\n\n...\n\nNext line."}]}),
+        ),
+    ]);
+    let ProviderResponse::Results(items) =
+        ExaMcpSearchProvider::new(&transport).search("orbit", 5, &NeverCancelled)
+    else {
+        panic!("missing highlights")
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].canonical_url, "https://example.test/orbit");
+    assert_eq!(items[0].excerpt, "One year. ... Next line.");
+}

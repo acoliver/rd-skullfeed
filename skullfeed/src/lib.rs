@@ -1,4 +1,6 @@
 pub use reader_core as data;
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+pub mod curl_transport;
 pub mod hosted_search;
 pub mod inference;
 pub mod research;

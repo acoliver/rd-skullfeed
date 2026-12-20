@@ -427,7 +427,11 @@ fn append_exa_text(
             append_text_record(&mut url, &mut excerpt, retrieved_at, excerpts, limit);
             url = canonical_web_url(value.trim());
             collecting_content = false;
-        } else if let Some(value) = trimmed.strip_prefix("Content:") {
+        } else if let Some(value) = trimmed
+            .strip_prefix("Content:")
+            .or_else(|| trimmed.strip_prefix("Highlights:"))
+            .or_else(|| trimmed.strip_prefix("Text:"))
+        {
             collecting_content = true;
             append_excerpt_line(&mut excerpt, value.trim());
         } else if trimmed.starts_with("Title:") && url.is_some() {
